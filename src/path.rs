@@ -3,7 +3,7 @@
 use crate::buildup::{BuildContext, Builder, operations};
 use crate::field::FieldDef;
 use crate::pack::{PackPiece, Packer};
-use crate::pattern::{Pattern, Sequences};
+use crate::pattern::{CounterFilter, Pattern, Sequences};
 use crate::piece::Placement;
 use crate::reach::Movement;
 use rayon::prelude::*;
@@ -65,7 +65,7 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
     let (need, pop) = piece_counts(request.field, &request.patterns, request.use_hold)?;
 
     let sequences = Sequences::new(request.patterns.clone(), pop);
-    let counters = sequences.maximal_counters();
+    let counters = CounterFilter::new(sequences.maximal_counters());
     let packer = Packer::new(request.field);
     let ctx = BuildContext {
         field: request.field,

@@ -1,0 +1,2 @@
+hold=use
+drop=softdrop

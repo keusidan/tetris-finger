@@ -9,7 +9,7 @@
 //! pieces is produced exactly once.
 
 use crate::field::{FieldDef, Grid, WIDTH, bit};
-use crate::pattern::PieceCounter;
+use crate::pattern::{CounterFilter, PieceCounter};
 use crate::piece::{Piece, Rotation, shape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,7 +98,7 @@ impl Packer {
 
     /// Split the search into independent subtrees (for parallel execution).
     /// Each task is a partial cover; finished covers may appear as tasks too.
-    pub fn split(&self, counters: &[PieceCounter], min_tasks: usize) -> Vec<PackTask> {
+    pub fn split(&self, counters: &CounterFilter, min_tasks: usize) -> Vec<PackTask> {
         let mut tasks = vec![PackTask { filled: self.field, counter: PieceCounter::EMPTY, chosen: Vec::new() }];
         for _ in 0..6 {
             if tasks.len() >= min_tasks {
@@ -119,7 +119,7 @@ impl Packer {
                         continue;
                     }
                     let counter = task.counter.add(p.piece);
-                    if !counters.iter().any(|c| c.contains(counter)) {
+                    if !counters.allows(counter) {
                         continue;
                     }
                     let mut chosen = task.chosen.clone();
@@ -140,7 +140,7 @@ impl Packer {
 
     /// Depth-first enumeration of all covers extending `task`.
     /// Only covers that admit an order of line clears are reported.
-    pub fn search(&self, task: &PackTask, counters: &[PieceCounter], on_cover: &mut impl FnMut(&[u32])) {
+    pub fn search(&self, task: &PackTask, counters: &CounterFilter, on_cover: &mut impl FnMut(&[u32])) {
         let mut chosen = task.chosen.clone();
         let mut separated: Vec<(u16, u16)> = chosen
             .iter()
@@ -155,7 +155,7 @@ impl Packer {
         &self,
         filled: Grid,
         counter: PieceCounter,
-        counters: &[PieceCounter],
+        counters: &CounterFilter,
         chosen: &mut Vec<u32>,
         separated: &mut Vec<(u16, u16)>,
         on_cover: &mut impl FnMut(&[u32]),
@@ -171,7 +171,7 @@ impl Packer {
                 continue;
             }
             let next_counter = counter.add(p.piece);
-            if !counters.iter().any(|c| c.contains(next_counter)) {
+            if !counters.allows(next_counter) {
                 continue;
             }
             if p.need != 0 {
@@ -251,7 +251,7 @@ mod tests {
         // 1 row with 4 empty cells: only a horizontal I fits.
         let f = FieldDef::from_rows(&["XXX____XXX"], 1).unwrap();
         let packer = Packer::new(&f);
-        let all = [PieceCounter(0x000f_0f0f_0f0f_0f0f)];
+        let all = CounterFilter::new(vec![PieceCounter(0x000f_0f0f_0f0f_0f0f)]);
         let mut covers = Vec::new();
         for task in packer.split(&all, 1) {
             packer.search(&task, &all, &mut |c| covers.push(c.to_vec()));

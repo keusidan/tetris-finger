@@ -80,6 +80,8 @@ pub struct Builder {
     /// Sequence-search states known to fail, tagged with the generation.
     failed: FxHashMap<(u32, u64, u8), u32>,
     path: Vec<u8>,
+    /// Visible field of the last `filled` grid seen (several piece types query the same state).
+    last_field: Option<(Grid, u16, Columns)>,
 }
 
 const NO_HOLD: u8 = 7;
@@ -245,8 +247,15 @@ impl Builder {
 
         let mut mask = 0u32;
         if wanted != 0 {
-            let cleared = full_rows(filled, height);
-            let cols = Columns::from_grid(filled, height, cleared);
+            let (cleared, cols) = match self.last_field {
+                Some((grid, cleared, cols)) if grid == filled => (cleared, cols),
+                _ => {
+                    let cleared = full_rows(filled, height);
+                    let cols = Columns::from_grid(filled, height, cleared);
+                    self.last_field = Some((filled, cleared, cols));
+                    (cleared, cols)
+                }
+            };
             let mut map: Option<ReachMap> = None;
             let mut bits = wanted;
             while bits != 0 {

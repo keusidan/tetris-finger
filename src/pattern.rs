@@ -309,6 +309,74 @@ impl PieceCounter {
     }
 }
 
+/// Fast "is this piece multiset still usable?" test for the packing search.
+///
+/// When the key space is small, every multiset below some maximal counter is
+/// precomputed into a bit table indexed in mixed radix; otherwise the maximal
+/// counters are scanned.
+pub struct CounterFilter {
+    maximal: Vec<PieceCounter>,
+    max: [u8; 7],
+    stride: [u32; 7],
+    table: Option<Vec<u64>>,
+}
+
+impl CounterFilter {
+    const TABLE_LIMIT: u64 = 1 << 26;
+
+    pub fn new(maximal: Vec<PieceCounter>) -> CounterFilter {
+        let mut max = [0u8; 7];
+        for c in &maximal {
+            for p in Piece::ALL {
+                max[p.index()] = max[p.index()].max(c.get(p));
+            }
+        }
+        let mut stride = [0u32; 7];
+        let mut size: u64 = 1;
+        for i in 0..7 {
+            stride[i] = size.min(u32::MAX as u64) as u32;
+            size = size.saturating_mul(max[i] as u64 + 1);
+        }
+        let mut filter = CounterFilter { maximal, max, stride, table: None };
+        if size <= Self::TABLE_LIMIT && size.saturating_mul(filter.maximal.len() as u64) <= 1 << 30 {
+            let mut table = vec![0u64; size.div_ceil(64) as usize];
+            let mut lanes = [0u8; 7];
+            for index in 0..size {
+                let mut rest = index;
+                for i in 0..7 {
+                    let radix = max[i] as u64 + 1;
+                    lanes[i] = (rest % radix) as u8;
+                    rest /= radix;
+                }
+                let counter = PieceCounter(lanes.iter().enumerate().fold(0u64, |acc, (i, &v)| acc | (v as u64) << (8 * i)));
+                if filter.maximal.iter().any(|m| m.contains(counter)) {
+                    table[(index / 64) as usize] |= 1 << (index % 64);
+                }
+            }
+            filter.table = Some(table);
+        }
+        filter
+    }
+
+    #[inline]
+    pub fn allows(&self, counter: PieceCounter) -> bool {
+        match &self.table {
+            Some(table) => {
+                let mut index = 0u64;
+                for i in 0..7 {
+                    let v = (counter.0 >> (8 * i)) as u8;
+                    if v > self.max[i] {
+                        return false;
+                    }
+                    index += v as u64 * self.stride[i] as u64;
+                }
+                table[(index / 64) as usize] & (1 << (index % 64)) != 0
+            }
+            None => self.maximal.iter().any(|m| m.contains(counter)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +429,13 @@ mod tests {
         assert!(max.iter().any(|m| m.contains(c)));
         c = c.add(Piece::T);
         assert!(!max.iter().any(|m| m.contains(c)));
+
+        let filter = CounterFilter::new(max.clone());
+        assert!(filter.table.is_some());
+        assert!(!filter.allows(c));
+        assert!(filter.allows(PieceCounter::EMPTY.add(Piece::S).add(Piece::Z).add(Piece::O)));
+        assert!(!filter.allows(PieceCounter::EMPTY.add(Piece::S).add(Piece::Z).add(Piece::O).add(Piece::I).add(Piece::J)));
+        let list = CounterFilter { table: None, ..CounterFilter::new(max) };
+        assert!(!list.allows(c));
     }
 }
