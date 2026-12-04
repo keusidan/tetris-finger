@@ -1,0 +1,273 @@
+//! Enumerating perfect-clear piece sets (exact cover of the empty cells).
+//!
+//! A [`PackPiece`] is a piece position in *original* coordinates. Its rows may be
+//! non-contiguous: e.g. a vertical I that uses rows 0, 1 and 3 needs row 2 to be
+//! cleared before it is placed (`need`). This is what solution-finder calls a
+//! "separable mino", and it is how line clears in the middle of a setup are covered.
+//!
+//! The search always covers the lowest, leftmost empty cell next, so every set of
+//! pieces is produced exactly once.
+
+use crate::field::{FieldDef, Grid, WIDTH, bit};
+use crate::pattern::PieceCounter;
+use crate::piece::{Piece, Rotation, shape};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PackPiece {
+    pub piece: Piece,
+    pub rotation: Rotation,
+    pub x: i8,
+    /// Row of the axis block in original coordinates.
+    pub axis_row: u8,
+    pub mask: Grid,
+    /// Rows occupied by this piece.
+    pub using: u16,
+    /// Rows that must already be cleared when this piece is placed.
+    pub need: u16,
+}
+
+pub struct Packer {
+    pub height: usize,
+    pub field: Grid,
+    pub pieces: Vec<PackPiece>,
+    /// Indices into `pieces`, grouped by the lowest cell each piece covers.
+    by_min_cell: Vec<Vec<u32>>,
+    area: Grid,
+}
+
+/// Visit every increasing choice of `k` rows out of `0..height`.
+fn row_choices(height: usize, k: usize, f: &mut impl FnMut(&[u8])) {
+    fn go(start: usize, height: usize, k: usize, buf: &mut Vec<u8>, f: &mut impl FnMut(&[u8])) {
+        if buf.len() == k {
+            f(buf);
+            return;
+        }
+        for y in start..height {
+            if height - y < k - buf.len() {
+                break;
+            }
+            buf.push(y as u8);
+            go(y + 1, height, k, buf, f);
+            buf.pop();
+        }
+    }
+    go(0, height, k, &mut Vec::with_capacity(k), f);
+}
+
+impl Packer {
+    pub fn new(field: &FieldDef) -> Packer {
+        let height = field.height;
+        let mut pieces = Vec::new();
+        for piece in Piece::ALL {
+            for &rotation in piece.canonical_rotations() {
+                let s = shape(piece, rotation);
+                let k = (s.max_y - s.min_y + 1) as usize;
+                row_choices(height, k, &mut |rows| {
+                    let using: u16 = rows.iter().fold(0, |acc, &y| acc | 1 << y);
+                    let span: u16 = ((1u32 << (rows[k - 1] + 1)) - (1u32 << rows[0])) as u16;
+                    let need = span & !using;
+                    for x in -(s.min_x as i32)..(WIDTH as i32 - s.max_x as i32) {
+                        let mut mask: Grid = 0;
+                        for &(dx, dy) in &s.cells {
+                            let row = rows[(dy - s.min_y) as usize] as usize;
+                            mask |= bit((x + dx as i32) as usize, row);
+                        }
+                        if mask & field.grid != 0 {
+                            continue;
+                        }
+                        pieces.push(PackPiece {
+                            piece,
+                            rotation,
+                            x: x as i8,
+                            axis_row: rows[(-s.min_y) as usize],
+                            mask,
+                            using,
+                            need,
+                        });
+                    }
+                });
+            }
+        }
+
+        let mut by_min_cell = vec![Vec::new(); height * WIDTH];
+        for (index, p) in pieces.iter().enumerate() {
+            by_min_cell[p.mask.trailing_zeros() as usize].push(index as u32);
+        }
+        Packer { height, field: field.grid, pieces, by_min_cell, area: crate::field::area_mask(height) }
+    }
+
+    /// Split the search into independent subtrees (for parallel execution).
+    /// Each task is a partial cover; finished covers may appear as tasks too.
+    pub fn split(&self, counters: &[PieceCounter], min_tasks: usize) -> Vec<PackTask> {
+        let mut tasks = vec![PackTask { filled: self.field, counter: PieceCounter::EMPTY, chosen: Vec::new() }];
+        for _ in 0..6 {
+            if tasks.len() >= min_tasks {
+                break;
+            }
+            let mut next = Vec::with_capacity(tasks.len() * 8);
+            let mut expanded = false;
+            for task in tasks {
+                let empty = self.area & !task.filled;
+                if empty == 0 {
+                    next.push(task);
+                    continue;
+                }
+                expanded = true;
+                for &index in &self.by_min_cell[empty.trailing_zeros() as usize] {
+                    let p = &self.pieces[index as usize];
+                    if p.mask & task.filled != 0 {
+                        continue;
+                    }
+                    let counter = task.counter.add(p.piece);
+                    if !counters.iter().any(|c| c.contains(counter)) {
+                        continue;
+                    }
+                    let mut chosen = task.chosen.clone();
+                    chosen.push(index);
+                    if p.need != 0 && !self.line_clear_order_exists(&chosen) {
+                        continue;
+                    }
+                    next.push(PackTask { filled: task.filled | p.mask, counter, chosen });
+                }
+            }
+            tasks = next;
+            if !expanded {
+                break;
+            }
+        }
+        tasks
+    }
+
+    /// Depth-first enumeration of all covers extending `task`.
+    /// Only covers that admit an order of line clears are reported.
+    pub fn search(&self, task: &PackTask, counters: &[PieceCounter], on_cover: &mut impl FnMut(&[u32])) {
+        let mut chosen = task.chosen.clone();
+        let mut separated: Vec<(u16, u16)> = chosen
+            .iter()
+            .map(|&i| &self.pieces[i as usize])
+            .filter(|p| p.need != 0)
+            .map(|p| (p.need, p.using))
+            .collect();
+        self.search_rec(task.filled, task.counter, counters, &mut chosen, &mut separated, on_cover);
+    }
+
+    fn search_rec(
+        &self,
+        filled: Grid,
+        counter: PieceCounter,
+        counters: &[PieceCounter],
+        chosen: &mut Vec<u32>,
+        separated: &mut Vec<(u16, u16)>,
+        on_cover: &mut impl FnMut(&[u32]),
+    ) {
+        let empty = self.area & !filled;
+        if empty == 0 {
+            on_cover(chosen);
+            return;
+        }
+        for &index in &self.by_min_cell[empty.trailing_zeros() as usize] {
+            let p = &self.pieces[index as usize];
+            if p.mask & filled != 0 {
+                continue;
+            }
+            let next_counter = counter.add(p.piece);
+            if !counters.iter().any(|c| c.contains(next_counter)) {
+                continue;
+            }
+            if p.need != 0 {
+                separated.push((p.need, p.using));
+                if !self.rows_clearable(separated) {
+                    separated.pop();
+                    continue;
+                }
+            }
+            chosen.push(index);
+            self.search_rec(filled | p.mask, next_counter, counters, chosen, separated, on_cover);
+            chosen.pop();
+            if p.need != 0 {
+                separated.pop();
+            }
+        }
+    }
+
+    /// Is there an order of line clears that lets every piece be placed?
+    /// (solution-finder's `BuildUp.checksKeyDirectly`)
+    pub fn line_clear_order_exists(&self, chosen: &[u32]) -> bool {
+        let separated: Vec<(u16, u16)> = chosen
+            .iter()
+            .map(|&i| &self.pieces[i as usize])
+            .filter(|p| p.need != 0)
+            .map(|p| (p.need, p.using))
+            .collect();
+        self.rows_clearable(&separated)
+    }
+
+    /// Fixed point over the pieces that need rows cleared first, as `(need, using)`.
+    /// Pieces without `need` can always go first, so they never block a row; a
+    /// failure therefore needs a cycle among separated pieces, and adding pieces
+    /// never turns a failure into a success (so partial sets can be pruned).
+    fn rows_clearable(&self, separated: &[(u16, u16)]) -> bool {
+        let fill: u16 = ((1u32 << self.height) - 1) as u16;
+        let mut cleared: u16 = 0;
+        let mut pending: u32 = if separated.len() >= 32 { u32::MAX } else { (1u32 << separated.len()) - 1 };
+        loop {
+            let mut next_cleared = fill;
+            let mut still = 0u32;
+            let mut bits = pending;
+            while bits != 0 {
+                let i = bits.trailing_zeros();
+                bits &= bits - 1;
+                let (need, using) = separated[i as usize];
+                if need & !cleared != 0 {
+                    still |= 1 << i;
+                    next_cleared &= !using;
+                }
+            }
+            if still == 0 {
+                return true;
+            }
+            if next_cleared == cleared {
+                return false;
+            }
+            cleared = next_cleared;
+            pending = still;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PackTask {
+    pub filled: Grid,
+    pub counter: PieceCounter,
+    pub chosen: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_covers_of_small_field() {
+        // 1 row with 4 empty cells: only a horizontal I fits.
+        let f = FieldDef::from_rows(&["XXX____XXX"], 1).unwrap();
+        let packer = Packer::new(&f);
+        let all = [PieceCounter(0x000f_0f0f_0f0f_0f0f)];
+        let mut covers = Vec::new();
+        for task in packer.split(&all, 1) {
+            packer.search(&task, &all, &mut |c| covers.push(c.to_vec()));
+        }
+        assert_eq!(covers.len(), 1);
+        assert_eq!(packer.pieces[covers[0][0] as usize].piece, Piece::I);
+    }
+
+    #[test]
+    fn separable_pieces_have_need_rows() {
+        let f = FieldDef::from_rows(&["_XXXXXXXXX", "_XXXXXXXXX", "XXXXXXXXXX", "_XXXXXXXXX", "_XXXXXXXXX"], 5)
+            .unwrap();
+        let packer = Packer::new(&f);
+        let vertical: Vec<&PackPiece> = packer.pieces.iter().filter(|p| p.piece == Piece::I).collect();
+        assert_eq!(vertical.len(), 1);
+        assert_eq!(vertical[0].need, 0b00100);
+        assert_eq!(vertical[0].using, 0b11011);
+    }
+}

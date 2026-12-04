@@ -1,0 +1,20 @@
+[package]
+name = "tetris-finger"
+version = "0.1.0"
+edition = "2024"
+description = "A fast Rust rewrite of solution-finder (perfect clear path search for Tetris)"
+license = "MIT"
+readme = "README.md"
+default-run = "tetris-finger"
+
+[dependencies]
+rayon = "1.10"
+rustc-hash = "2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.bench]
+inherits = "release"

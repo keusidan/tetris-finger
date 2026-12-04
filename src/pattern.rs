@@ -1,0 +1,365 @@
+//! Piece sequence patterns (solution-finder syntax).
+//!
+//! Supported syntax per line: piece letters (`TIJLOSZ`), `*` (any one piece),
+//! `*pN` / `*!`, `[TIJ]`, `[^TI]`, `[TIJ]pN`, `[TIJ]!`. Spaces and commas are ignored.
+//!
+//! A pattern is never expanded into a list of sequences: it is walked as a small
+//! automaton (`SeqState`), so `*p7*p7` costs nothing to represent.
+
+use crate::piece::Piece;
+use rustc_hash::FxHashSet;
+
+pub const ALL_PIECES: u8 = 0b111_1111;
+
+/// Draw `count` distinct pieces (in any order) from `set`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Element {
+    pub set: u8,
+    pub count: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pattern {
+    pub source: String,
+    pub elements: Vec<Element>,
+}
+
+impl Pattern {
+    pub fn len(&self) -> usize {
+        self.elements.iter().map(|e| e.count as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+
+    pub fn parse(source: &str) -> Result<Pattern, String> {
+        let chars: Vec<char> = source.chars().collect();
+        let mut i = 0;
+        let mut elements = Vec::new();
+
+        let skip = |i: &mut usize| {
+            while *i < chars.len() && (chars[*i] == ' ' || chars[*i] == ',') {
+                *i += 1;
+            }
+        };
+
+        // Parses an optional `pN` or `!` suffix directly after `*` or `]`.
+        let suffix = |i: &mut usize, set_size: u8| -> Result<u8, String> {
+            match chars.get(*i).map(|c| c.to_ascii_lowercase()) {
+                Some('p') => {
+                    *i += 1;
+                    let start = *i;
+                    while *i < chars.len() && chars[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                    let n: u8 = chars[start..*i]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .map_err(|_| format!("pattern '{source}': expected number after 'p'"))?;
+                    if n == 0 {
+                        return Err(format!("pattern '{source}': no pop"));
+                    }
+                    if n > set_size {
+                        return Err(format!("pattern '{source}': over pop"));
+                    }
+                    Ok(n)
+                }
+                Some('!') => {
+                    *i += 1;
+                    Ok(set_size)
+                }
+                _ => Ok(1),
+            }
+        };
+
+        loop {
+            skip(&mut i);
+            let Some(&c) = chars.get(i) else { break };
+            i += 1;
+            if let Some(piece) = Piece::from_char(c) {
+                elements.push(Element { set: 1 << piece.index(), count: 1 });
+            } else if c == '*' {
+                let count = suffix(&mut i, 7)?;
+                elements.push(Element { set: ALL_PIECES, count });
+            } else if c == '[' {
+                let mut negate = false;
+                let mut set = 0u8;
+                loop {
+                    let Some(&c) = chars.get(i) else {
+                        return Err(format!("pattern '{source}': not found ']'"));
+                    };
+                    i += 1;
+                    match c {
+                        ']' => break,
+                        ' ' => {}
+                        '^' if set == 0 && !negate => negate = true,
+                        _ => {
+                            let piece = Piece::from_char(c)
+                                .ok_or_else(|| format!("pattern '{source}': unknown piece '{c}' in []"))?;
+                            let bit = 1 << piece.index();
+                            if set & bit != 0 {
+                                return Err(format!("pattern '{source}': duplicate '{c}' in []"));
+                            }
+                            set |= bit;
+                        }
+                    }
+                }
+                if negate {
+                    set = ALL_PIECES & !set;
+                }
+                if set == 0 {
+                    return Err(format!("pattern '{source}': empty []"));
+                }
+                let count = suffix(&mut i, set.count_ones() as u8)?;
+                elements.push(Element { set, count });
+            } else {
+                return Err(format!("pattern '{source}': unknown block type '{c}'"));
+            }
+        }
+
+        if elements.is_empty() {
+            return Err(format!("pattern '{source}': empty"));
+        }
+        Ok(Pattern { source: source.to_owned(), elements })
+    }
+}
+
+/// Parse pattern lines (from a file or from `-p` split by `;`).
+pub fn parse_patterns<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<Pattern>, String> {
+    let mut patterns = Vec::new();
+    for line in lines {
+        let mut text = line.trim();
+        if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+            text = &text[1..text.len() - 1];
+        }
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        patterns.push(Pattern::parse(text)?);
+    }
+    if patterns.is_empty() {
+        return Err("Should specify patterns, not allow empty".to_owned());
+    }
+    Ok(patterns)
+}
+
+/// A position inside one pattern, truncated after `limit` pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SeqState {
+    pub pattern: u16,
+    pub element: u8,
+    /// Pieces still available in the current element.
+    pub remaining: u8,
+    /// Pieces already drawn from the current element.
+    pub drawn: u8,
+    /// Pieces consumed from the whole sequence.
+    pub consumed: u8,
+}
+
+impl SeqState {
+    #[inline]
+    pub fn key(&self) -> u64 {
+        (self.pattern as u64) << 32
+            | (self.element as u64) << 24
+            | (self.remaining as u64) << 16
+            | (self.drawn as u64) << 8
+            | self.consumed as u64
+    }
+}
+
+/// The set of sequences described by all patterns, truncated to `limit` pieces.
+#[derive(Clone, Debug)]
+pub struct Sequences {
+    pub patterns: Vec<Pattern>,
+    pub limit: usize,
+}
+
+impl Sequences {
+    pub fn new(patterns: Vec<Pattern>, limit: usize) -> Sequences {
+        Sequences { patterns, limit }
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = SeqState> + '_ {
+        self.patterns.iter().enumerate().map(|(index, pattern)| SeqState {
+            pattern: index as u16,
+            element: 0,
+            remaining: pattern.elements[0].set,
+            drawn: 0,
+            consumed: 0,
+        })
+    }
+
+    /// Next pieces that can be drawn, with the resulting state. At most 7 entries.
+    #[inline]
+    pub fn next(&self, state: SeqState, out: &mut [(Piece, SeqState); 7]) -> usize {
+        if state.consumed as usize >= self.limit {
+            return 0;
+        }
+        let elements = &self.patterns[state.pattern as usize].elements;
+        let Some(element) = elements.get(state.element as usize) else {
+            return 0;
+        };
+        let mut n = 0;
+        let mut bits = state.remaining;
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let piece = Piece::from_index(index);
+            let mut next = SeqState {
+                remaining: state.remaining & !(1 << index),
+                drawn: state.drawn + 1,
+                consumed: state.consumed + 1,
+                ..state
+            };
+            if next.drawn == element.count {
+                next.element += 1;
+                next.drawn = 0;
+                next.remaining = elements.get(next.element as usize).map_or(0, |e| e.set);
+            }
+            out[n] = (piece, next);
+            n += 1;
+        }
+        n
+    }
+
+    /// Number of distinct truncated sequences, deduplicated across patterns
+    /// (counted lazily; may be large).
+    pub fn count_distinct(&self) -> usize {
+        let mut seen: FxHashSet<Vec<Piece>> = FxHashSet::default();
+        let mut buf = Vec::new();
+        for root in self.roots() {
+            self.collect(root, &mut buf, &mut seen);
+        }
+        seen.len()
+    }
+
+    fn collect(&self, state: SeqState, buf: &mut Vec<Piece>, seen: &mut FxHashSet<Vec<Piece>>) {
+        let mut out = [(Piece::T, state); 7];
+        let n = self.next(state, &mut out);
+        if n == 0 {
+            seen.insert(buf.clone());
+            return;
+        }
+        for &(piece, next) in &out[..n] {
+            buf.push(piece);
+            self.collect(next, buf, seen);
+            buf.pop();
+        }
+    }
+
+    /// Multisets of pieces of the truncated sequences, with dominated ones removed.
+    pub fn maximal_counters(&self) -> Vec<PieceCounter> {
+        let mut frontier: FxHashSet<(u64, PieceCounter)> = FxHashSet::default();
+        let mut finals: FxHashSet<PieceCounter> = FxHashSet::default();
+        let mut out = [(Piece::T, self.roots().next().unwrap()); 7];
+        let mut stack: Vec<(SeqState, PieceCounter)> = self.roots().map(|s| (s, PieceCounter::EMPTY)).collect();
+        while let Some((state, counter)) = stack.pop() {
+            if !frontier.insert((state.key(), counter)) {
+                continue;
+            }
+            let n = self.next(state, &mut out);
+            if n == 0 {
+                finals.insert(counter);
+                continue;
+            }
+            for &(piece, next) in &out[..n] {
+                stack.push((next, counter.add(piece)));
+            }
+        }
+        let finals: Vec<PieceCounter> = finals.into_iter().collect();
+        let mut maximal: Vec<PieceCounter> = finals
+            .iter()
+            .copied()
+            .filter(|c| !finals.iter().any(|o| o != c && o.contains(*c)))
+            .collect();
+        maximal.sort_unstable_by_key(|c| c.0);
+        maximal
+    }
+}
+
+/// A multiset of pieces packed in 8 bits per piece (top bit of each lane is a guard).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct PieceCounter(pub u64);
+
+impl PieceCounter {
+    pub const EMPTY: PieceCounter = PieceCounter(0);
+    const GUARD: u64 = 0x0080_8080_8080_8080;
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub fn add(self, piece: Piece) -> PieceCounter {
+        PieceCounter(self.0 + (1u64 << (piece.index() * 8)))
+    }
+
+    #[inline]
+    pub fn get(self, piece: Piece) -> u8 {
+        (self.0 >> (piece.index() * 8)) as u8
+    }
+
+    /// True when `self` has at least as many of every piece as `other` (SWAR compare).
+    #[inline]
+    pub fn contains(self, other: PieceCounter) -> bool {
+        ((self.0 | Self::GUARD) - other.0) & Self::GUARD == Self::GUARD
+    }
+
+    pub fn total(self) -> u32 {
+        Piece::ALL.iter().map(|&p| self.get(p) as u32).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(patterns: &[&str], limit: usize) -> Vec<String> {
+        let seq = Sequences::new(parse_patterns(patterns.iter().copied()).unwrap(), limit);
+        let mut seen = FxHashSet::default();
+        let mut buf = Vec::new();
+        for root in seq.roots() {
+            seq.collect(root, &mut buf, &mut seen);
+        }
+        let mut v: Vec<String> = seen.into_iter().map(|s| s.iter().map(|p| p.name()).collect()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn simple_sequence() {
+        assert_eq!(expand(&["LJITZ"], 10), vec!["LJITZ"]);
+        assert_eq!(expand(&["L,J, I"], 10), vec!["LJI"]);
+        assert_eq!(expand(&["LJITZ"], 3), vec!["LJI"]);
+    }
+
+    #[test]
+    fn bags() {
+        assert_eq!(expand(&["*p7"], 7).len(), 5040);
+        assert_eq!(expand(&["*!"], 7).len(), 5040);
+        assert_eq!(expand(&["T*"], 7).len(), 7);
+        assert_eq!(expand(&["[SZ]p2"], 7), vec!["SZ", "ZS"]);
+        assert_eq!(expand(&["[^TIJLO]"], 7), vec!["S", "Z"]);
+        assert_eq!(expand(&["*p7*p4"], 8).len(), 5040 * 7);
+        assert_eq!(expand(&["[tij]P2"], 8).len(), 6);
+    }
+
+    #[test]
+    fn errors() {
+        assert!(Pattern::parse("X").is_err());
+        assert!(Pattern::parse("[TT]").is_err());
+        assert!(Pattern::parse("[TI]p3").is_err());
+        assert!(Pattern::parse("*p0").is_err());
+        assert!(Pattern::parse("[TI").is_err());
+    }
+
+    #[test]
+    fn counters() {
+        let seq = Sequences::new(parse_patterns(["*p7"]).unwrap(), 4);
+        let max = seq.maximal_counters();
+        assert_eq!(max.len(), 35);
+        let mut c = PieceCounter::EMPTY.add(Piece::T).add(Piece::I);
+        assert!(max.iter().any(|m| m.contains(c)));
+        c = c.add(Piece::T);
+        assert!(!max.iter().any(|m| m.contains(c)));
+    }
+}

@@ -1,0 +1,5 @@
+target/
+output/
+# local tool settings
+.claude/
+.mcp.json

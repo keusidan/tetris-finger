@@ -1,0 +1,309 @@
+//! Piece movement: which positions can a piece reach and lock at?
+//!
+//! solution-finder answers this per target with a recursive backward search.
+//! Here the whole reachable set of a piece is computed at once with bitboard
+//! flood fill: positions are stored as one `u32` per column and rotation
+//! (`bit y` = axis at row `y`), so a move is a shift and a kick is a shift plus
+//! a column offset. Every operation touches 10 lanes of `u32`, which the
+//! compiler vectorizes.
+
+use crate::field::{Columns, WIDTH};
+use crate::kicks::{Direction, RotationSystem};
+use crate::piece::{Piece, Placement, Rotation, shape};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropType {
+    /// Hard drop only: the piece falls straight from above.
+    Harddrop,
+    /// Soft drop with left/right moves and CW/CCW rotations (solution-finder default).
+    Softdrop,
+    /// Soft drop with 180 rotations as well (requires kicks with 180 definitions).
+    Softdrop180,
+}
+
+impl DropType {
+    pub fn parse(s: &str) -> Result<DropType, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "hard" | "harddrop" => Ok(DropType::Harddrop),
+            "soft" | "softdrop" => Ok(DropType::Softdrop),
+            "180" | "soft180" | "softdrop180" => Ok(DropType::Softdrop180),
+            other => Err(format!("Unsupported drop type: {other} (supported: harddrop, softdrop, softdrop180)")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DropType::Harddrop => "harddrop",
+            DropType::Softdrop => "softdrop",
+            DropType::Softdrop180 => "softdrop180",
+        }
+    }
+}
+
+/// Reachable axis positions for one piece: `pos[rotation][x]` bit `y`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReachMap {
+    pub pos: [[u32; WIDTH]; 4],
+}
+
+impl ReachMap {
+    #[inline]
+    fn contains_exact(&self, rotation: Rotation, x: i32, y: i32) -> bool {
+        (0..WIDTH as i32).contains(&x) && (0..32).contains(&y) && self.pos[rotation.index()][x as usize] & (1 << y) != 0
+    }
+}
+
+pub struct Movement {
+    system: RotationSystem,
+    drop: DropType,
+    directions: Vec<Direction>,
+    max_kick_y: i32,
+    /// `[piece][rotation]` -> placements with the same blocks: (rotation, dx, dy)
+    equivalents: [[Vec<(Rotation, i8, i8)>; 4]; 7],
+}
+
+impl Movement {
+    pub fn new(system: RotationSystem, drop: DropType) -> Result<Movement, String> {
+        let mut directions = vec![Direction::Cw, Direction::Ccw];
+        if drop == DropType::Softdrop180 {
+            if !system.supports_180() {
+                return Err(format!("Kicks '{}' have no 180 rotation definitions", system.name()));
+            }
+            directions.push(Direction::Flip);
+        }
+        let max_kick_y = system.max_abs_kick_y() as i32;
+        if max_kick_y > 6 {
+            return Err(format!("Kicks '{}': vertical kicks larger than 6 are not supported", system.name()));
+        }
+        let equivalents = std::array::from_fn(|p| {
+            std::array::from_fn(|r| {
+                let base = Placement { piece: Piece::from_index(p), rotation: Rotation::from_index(r), x: 0, y: 0 };
+                base.equivalents().map(|e| (e.rotation, e.x, e.y)).collect()
+            })
+        });
+        Ok(Movement { system, drop, directions, max_kick_y, equivalents })
+    }
+
+    pub fn drop_type(&self) -> DropType {
+        self.drop
+    }
+
+    pub fn rotation_system(&self) -> &RotationSystem {
+        &self.system
+    }
+
+    /// Positions where the piece fits: `free[rotation][x]` bit `y`.
+    #[inline]
+    fn free_map(cols: &Columns, piece: Piece, rotation: Rotation) -> [u32; WIDTH] {
+        let s = shape(piece, rotation);
+        let mut free = [0u32; WIDTH];
+        let lo = -(s.min_x as i32);
+        let hi = WIDTH as i32 - s.max_x as i32;
+        for x in lo..hi {
+            let mut m = u32::MAX;
+            for &(dx, dy) in &s.cells {
+                let empty = !cols.0[(x + dx as i32) as usize];
+                m &= if dy >= 0 { empty >> dy } else { empty << -dy };
+            }
+            free[x as usize] = m;
+        }
+        free
+    }
+
+    /// Fill downwards through `free` from `start` (Kogge-Stone occluded fill).
+    #[inline(always)]
+    fn fill_down(start: u32, free: u32) -> u32 {
+        let mut g = start;
+        let mut p = free;
+        g |= p & (g >> 1);
+        p &= p >> 1;
+        g |= p & (g >> 2);
+        p &= p >> 2;
+        g |= p & (g >> 4);
+        p &= p >> 4;
+        g |= p & (g >> 8);
+        p &= p >> 8;
+        g |= p & (g >> 16);
+        g
+    }
+
+    /// All positions reachable from above `height` (the clear line) on this field.
+    pub fn reach_map(&self, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        let height = height as i32;
+        // Track positions up to `band_top`; anything higher is in empty sky and reachable anyway.
+        let band_top = height + 2 + self.max_kick_y;
+        debug_assert!(band_top + self.max_kick_y + 2 < 32);
+        let band: u32 = (1u32 << (band_top + 1)) - 1;
+
+        let mut free = [[0u32; WIDTH]; 4];
+        let mut reach = ReachMap::default();
+        for rotation in Rotation::ALL {
+            let r = rotation.index();
+            free[r] = Self::free_map(cols, piece, rotation);
+            for f in &mut free[r] {
+                *f &= band;
+            }
+            // Seed: every position whose blocks are all above the clear line.
+            let lowest = height - shape(piece, rotation).min_y as i32;
+            let seed = band & !((1u32 << lowest) - 1);
+            for x in 0..WIDTH {
+                reach.pos[r][x] = free[r][x] & seed;
+            }
+        }
+
+        let mut dirty = [true; 4];
+        while let Some(r) = dirty.iter().position(|&d| d) {
+            dirty[r] = false;
+            let rotation = Rotation::from_index(r);
+
+            // Shift left/right and soft drop until nothing changes.
+            let pos = &mut reach.pos[r];
+            let fr = &free[r];
+            loop {
+                let before = *pos;
+                for x in 0..WIDTH {
+                    pos[x] = Self::fill_down(pos[x], fr[x]);
+                }
+                for x in 1..WIDTH {
+                    pos[x] |= pos[x - 1] & fr[x];
+                }
+                for x in (0..WIDTH - 1).rev() {
+                    pos[x] |= pos[x + 1] & fr[x];
+                }
+                if *pos == before {
+                    break;
+                }
+            }
+
+            // Rotate: the first kick that fits is taken, later kicks are not tried.
+            for &direction in &self.directions {
+                let to = direction.apply(rotation);
+                let t = to.index();
+                let kicks = self.system.kicks(piece, rotation, direction);
+                let mut grew = false;
+                for x in 0..WIDTH {
+                    let mut rest = reach.pos[r][x];
+                    for &(kx, ky) in kicks {
+                        if rest == 0 {
+                            break;
+                        }
+                        let tx = x as i32 + kx as i32;
+                        if !(0..WIDTH as i32).contains(&tx) {
+                            continue;
+                        }
+                        let target = free[t][tx as usize];
+                        let ok = rest & if ky >= 0 { target >> ky } else { target << -ky };
+                        if ok == 0 {
+                            continue;
+                        }
+                        rest &= !ok;
+                        let moved = (if ky >= 0 { ok << ky } else { ok >> -ky }) & band;
+                        let slot = &mut reach.pos[t][tx as usize];
+                        if moved & !*slot != 0 {
+                            *slot |= moved;
+                            grew = true;
+                        }
+                    }
+                }
+                if grew {
+                    dirty[t] = true;
+                }
+            }
+        }
+        reach
+    }
+
+    /// Can the piece fall straight down from the sky into this position?
+    #[inline]
+    pub fn harddrop_reachable(cols: &Columns, placement: &Placement) -> bool {
+        placement
+            .cells()
+            .iter()
+            .all(|&(x, y)| (cols.0[x as usize] as u64) >> y == 0)
+    }
+
+    #[inline]
+    pub fn on_ground(cols: &Columns, placement: &Placement) -> bool {
+        placement.cells().iter().any(|&(x, y)| cols.is_filled(x as i32, y as i32 - 1))
+    }
+
+    /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?
+    pub fn reachable(
+        &self,
+        cols: &Columns,
+        placement: &Placement,
+        height: usize,
+        map: &mut Option<ReachMap>,
+    ) -> bool {
+        if Self::harddrop_reachable(cols, placement) {
+            return true;
+        }
+        if self.drop == DropType::Harddrop {
+            return false;
+        }
+        let map = map.get_or_insert_with(|| self.reach_map(cols, placement.piece, height));
+        self.equivalents[placement.piece.index()][placement.rotation.index()]
+            .iter()
+            .any(|&(rotation, dx, dy)| map.contains_exact(rotation, placement.x as i32 + dx as i32, placement.y as i32 + dy as i32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows top to bottom; no validity checks so tests can use any shape.
+    fn cols(rows: &[&str]) -> (Columns, usize) {
+        let mut grid = 0u128;
+        for (i, row) in rows.iter().rev().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                if ch != '_' {
+                    grid |= crate::field::bit(x, i);
+                }
+            }
+        }
+        (Columns::from_grid(grid, rows.len(), 0), rows.len())
+    }
+
+    fn check(rows: &[&str], p: Placement, drop: DropType) -> bool {
+        let (c, h) = cols(rows);
+        let m = Movement::new(RotationSystem::srs(), drop).unwrap();
+        m.reachable(&c, &p, h, &mut None)
+    }
+
+    #[test]
+    fn tsd_slot_is_reachable_by_spin() {
+        let rows = ["__________", "X_________", "___XXXXXXX", "X_XXXXXXXX"];
+        let t = Placement { piece: Piece::T, rotation: Rotation::Reverse, x: 1, y: 1 };
+        let (c, _) = cols(&rows);
+        assert!(!Movement::harddrop_reachable(&c, &t));
+        assert!(Movement::on_ground(&c, &t));
+        assert!(check(&rows, t, DropType::Softdrop));
+        assert!(!check(&rows, t, DropType::Harddrop));
+    }
+
+    #[test]
+    fn sealed_hole_is_unreachable() {
+        let rows = ["XXXXXXXXXX", "____XXXXXX", "XXXXXXXXXX", "XXXXXXXXXX"];
+        let i = Placement { piece: Piece::I, rotation: Rotation::Spawn, x: 1, y: 2 };
+        assert!(!check(&rows, i, DropType::Softdrop));
+    }
+
+    #[test]
+    fn tuck_under_overhang() {
+        let o = Placement { piece: Piece::O, rotation: Rotation::Spawn, x: 0, y: 0 };
+        assert!(check(&["XXXX______", "__________", "__________"], o, DropType::Softdrop));
+        assert!(!check(&["XXXX______", "__________", "__________"], o, DropType::Harddrop));
+        assert!(!check(&["XXXX______", "__X_______", "__X_______"], o, DropType::Softdrop));
+    }
+
+    #[test]
+    fn equivalent_rotation_counts() {
+        // I vertical in a 1-wide well: reachable as Right or Left, either representation works.
+        let rows = ["_XXXXXXXXX", "_XXXXXXXXX", "_XXXXXXXXX", "_XXXXXXXXX"];
+        let left = Placement { piece: Piece::I, rotation: Rotation::Left, x: 0, y: 1 };
+        let right = Placement { piece: Piece::I, rotation: Rotation::Right, x: 0, y: 2 };
+        assert!(check(&rows, left, DropType::Softdrop));
+        assert!(check(&rows, right, DropType::Softdrop));
+    }
+}

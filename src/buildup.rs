@@ -1,0 +1,290 @@
+//! Can a set of pieces actually be built in order from the given piece sequences?
+//!
+//! The search walks states `(placed set, position in the sequence automaton, hold)`.
+//! Two memo tables keep it small:
+//! * which pieces of a given type can be placed (on ground and reachable) after a
+//!   given subset has been placed — the movement flood fill runs once per entry;
+//! * states already known to fail.
+
+use crate::field::{Columns, FieldDef, Grid, full_rows};
+use crate::pack::PackPiece;
+use crate::pattern::{SeqState, Sequences};
+use crate::piece::{Piece, Placement};
+use crate::reach::{Movement, ReachMap};
+use rustc_hash::FxHashMap;
+
+pub struct BuildContext<'a> {
+    pub field: &'a FieldDef,
+    pub movement: &'a Movement,
+    pub sequences: &'a Sequences,
+    pub use_hold: bool,
+}
+
+/// Memo keyed by small integers. Entries are tagged with a generation number, so
+/// starting a new candidate is O(1) instead of clearing a table.
+#[derive(Default)]
+struct Memo {
+    generation: u32,
+    dense: Vec<(u32, u32)>,
+    use_dense: bool,
+    sparse: FxHashMap<u64, u32>,
+}
+
+impl Memo {
+    /// Keys up to 2^20 use a flat array; larger key spaces fall back to a hash map.
+    const DENSE_BITS: usize = 20;
+
+    fn reset(&mut self, key_bits: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.dense.iter_mut().for_each(|e| e.0 = 0);
+            self.generation = 1;
+        }
+        self.use_dense = key_bits <= Self::DENSE_BITS;
+        if self.use_dense {
+            if self.dense.len() < 1 << key_bits {
+                self.dense.resize(1 << key_bits, (0, 0));
+            }
+        } else {
+            self.sparse.clear();
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<u32> {
+        if self.use_dense {
+            let (g, v) = self.dense[key as usize];
+            (g == self.generation).then_some(v)
+        } else {
+            self.sparse.get(&key).copied()
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, key: u64, value: u32) {
+        if self.use_dense {
+            self.dense[key as usize] = (self.generation, value);
+        } else {
+            self.sparse.insert(key, value);
+        }
+    }
+}
+
+/// Per-thread scratch space, reused between candidates.
+#[derive(Default)]
+pub struct Builder {
+    /// `(placed << 3 | piece)` -> pieces of that type that can lock now.
+    placeable: Memo,
+    /// `placed` -> can every remaining piece still be placed in some order? (0/1)
+    completable: Memo,
+    /// Sequence-search states known to fail, tagged with the generation.
+    failed: FxHashMap<(u32, u64, u8), u32>,
+    path: Vec<u8>,
+}
+
+const NO_HOLD: u8 = 7;
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder::default()
+    }
+
+    /// Returns a build order (indices into `pieces`) if one exists.
+    pub fn find_order(&mut self, ctx: &BuildContext, pieces: &[&PackPiece]) -> Option<Vec<u8>> {
+        assert!(pieces.len() <= 32, "too many pieces for one candidate");
+        self.placeable.reset(pieces.len() + 3);
+        self.completable.reset(pieces.len());
+        if self.failed.len() > 1 << 20 {
+            self.failed.clear();
+        }
+        self.path.clear();
+
+        // Most candidate sets cannot be stacked in any order at all; reject those
+        // before looking at piece sequences.
+        if !self.completable(ctx, pieces, 0, ctx.field.grid) {
+            return None;
+        }
+
+        let mut out = [(Piece::T, ctx.sequences.roots().next()?); 7];
+        for root in ctx.sequences.roots() {
+            if ctx.use_hold {
+                // Like solution-finder: the first piece starts "in hand" as the hold candidate.
+                let n = ctx.sequences.next(root, &mut out);
+                for &(first, state) in &out[..n] {
+                    if self.dfs(ctx, pieces, 0, ctx.field.grid, state, first as u8) {
+                        return Some(self.path.clone());
+                    }
+                }
+            } else if self.dfs(ctx, pieces, 0, ctx.field.grid, root, NO_HOLD) {
+                return Some(self.path.clone());
+            }
+        }
+        None
+    }
+
+    fn dfs(
+        &mut self,
+        ctx: &BuildContext,
+        pieces: &[&PackPiece],
+        placed: u32,
+        filled: Grid,
+        state: SeqState,
+        hold: u8,
+    ) -> bool {
+        if placed.count_ones() as usize == pieces.len() {
+            return true;
+        }
+        let key = (placed, state.key(), hold);
+        let generation = self.completable.generation;
+        if self.failed.get(&key) == Some(&generation) {
+            return false;
+        }
+
+        let mut out = [(Piece::T, state); 7];
+        let n = ctx.sequences.next(state, &mut out);
+
+        if hold != NO_HOLD {
+            let hold_piece = Piece::from_index(hold as usize);
+            if n == 0 {
+                if self.try_piece(ctx, pieces, placed, filled, hold_piece, state, NO_HOLD) {
+                    return true;
+                }
+            } else {
+                for &(current, next) in &out[..n] {
+                    // Swap: place the held piece, the current piece goes to hold.
+                    if self.try_piece(ctx, pieces, placed, filled, hold_piece, next, current as u8) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for &(current, next) in &out[..n] {
+            if self.try_piece(ctx, pieces, placed, filled, current, next, hold) {
+                return true;
+            }
+        }
+
+        self.failed.insert(key, generation);
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_piece(
+        &mut self,
+        ctx: &BuildContext,
+        pieces: &[&PackPiece],
+        placed: u32,
+        filled: Grid,
+        piece: Piece,
+        next: SeqState,
+        next_hold: u8,
+    ) -> bool {
+        let mut candidates = self.placeable_mask(ctx, pieces, placed, filled, piece);
+        while candidates != 0 {
+            let index = candidates.trailing_zeros();
+            candidates &= candidates - 1;
+            let p = pieces[index as usize];
+            if !self.completable(ctx, pieces, placed | 1 << index, filled | p.mask) {
+                continue;
+            }
+            self.path.push(index as u8);
+            if self.dfs(ctx, pieces, placed | 1 << index, filled | p.mask, next, next_hold) {
+                return true;
+            }
+            self.path.pop();
+        }
+        false
+    }
+
+    fn completable(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], placed: u32, filled: Grid) -> bool {
+        let all = if pieces.len() == 32 { u32::MAX } else { (1u32 << pieces.len()) - 1 };
+        if placed == all {
+            return true;
+        }
+        if let Some(known) = self.completable.get(placed as u64) {
+            return known != 0;
+        }
+        let mut types = 0u8;
+        for (i, p) in pieces.iter().enumerate() {
+            if placed & (1 << i) == 0 {
+                types |= 1 << p.piece.index();
+            }
+        }
+        let mut result = false;
+        'outer: while types != 0 {
+            let piece = Piece::from_index(types.trailing_zeros() as usize);
+            types &= types - 1;
+            let mut candidates = self.placeable_mask(ctx, pieces, placed, filled, piece);
+            while candidates != 0 {
+                let i = candidates.trailing_zeros();
+                candidates &= candidates - 1;
+                if self.completable(ctx, pieces, placed | 1 << i, filled | pieces[i as usize].mask) {
+                    result = true;
+                    break 'outer;
+                }
+            }
+        }
+        self.completable.set(placed as u64, result as u32);
+        result
+    }
+
+    /// Pieces of type `piece` (not yet placed) that can lock right now.
+    fn placeable_mask(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], placed: u32, filled: Grid, piece: Piece) -> u32 {
+        let key = (placed as u64) << 3 | piece.index() as u64;
+        if let Some(mask) = self.placeable.get(key) {
+            return mask;
+        }
+
+        let height = ctx.field.height;
+        let mut wanted = 0u32;
+        for (i, p) in pieces.iter().enumerate() {
+            if p.piece == piece && placed & (1 << i) == 0 {
+                wanted |= 1 << i;
+            }
+        }
+
+        let mut mask = 0u32;
+        if wanted != 0 {
+            let cleared = full_rows(filled, height);
+            let cols = Columns::from_grid(filled, height, cleared);
+            let mut map: Option<ReachMap> = None;
+            let mut bits = wanted;
+            while bits != 0 {
+                let i = bits.trailing_zeros();
+                bits &= bits - 1;
+                let p = pieces[i as usize];
+                if p.need & !cleared != 0 {
+                    continue;
+                }
+                let placement = current_placement(p, cleared);
+                if Movement::on_ground(&cols, &placement) && ctx.movement.reachable(&cols, &placement, height, &mut map) {
+                    mask |= 1 << i;
+                }
+            }
+        }
+        self.placeable.set(key, mask);
+        mask
+    }
+}
+
+/// Where the piece is in the visible field once `cleared` rows are gone.
+#[inline]
+pub fn current_placement(p: &PackPiece, cleared: u16) -> Placement {
+    let below = cleared & ((1u16 << p.axis_row) - 1);
+    Placement { piece: p.piece, rotation: p.rotation, x: p.x, y: p.axis_row as i8 - below.count_ones() as i8 }
+}
+
+/// Convert a build order into the operations solution-finder prints
+/// (coordinates relative to the field at the moment each piece is placed).
+pub fn operations(field: &FieldDef, pieces: &[&PackPiece], order: &[u8]) -> Vec<Placement> {
+    let mut filled = field.grid;
+    order
+        .iter()
+        .map(|&i| {
+            let p = pieces[i as usize];
+            let placement = current_placement(p, full_rows(filled, field.height));
+            filled |= p.mask;
+            placement
+        })
+        .collect()
+}
