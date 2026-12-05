@@ -355,6 +355,12 @@ fn fumen_util(args: &[String]) -> Result<(), String> {
         let pages = fumen::decode(&input)?;
         let out = match mode.as_str() {
             "reduce" => fumen::encode(&[reduce(&pages)?]),
+            "text" => {
+                let f = pages[0].field_with_piece();
+                let h = f.used_height().max(1);
+                println!("{}", f.to_text(h).trim_end().replace('\n', "/"));
+                continue;
+            }
             "remove-comment" => {
                 let pages: Vec<Page> = pages.into_iter().map(|mut p| {
                     p.comment.clear();

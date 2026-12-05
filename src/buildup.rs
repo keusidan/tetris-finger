@@ -18,6 +18,8 @@ pub struct BuildContext<'a> {
     pub movement: &'a Movement,
     pub sequences: &'a Sequences,
     pub use_hold: bool,
+    /// Full rows are cleared (perfect clear search). `false` keeps them as blocks (setup).
+    pub line_clear: bool,
 }
 
 /// Memo keyed by small integers. Entries are tagged with a generation number, so
@@ -170,6 +172,43 @@ impl Builder {
         true
     }
 
+    /// Number of distinct orders in which the whole set can be stacked (ignoring sequences).
+    pub fn count_orders(&mut self, ctx: &BuildContext, pieces: &[&PackPiece]) -> u64 {
+        self.placeable.reset(pieces.len() + 3);
+        self.completable.reset(pieces.len());
+        let mut memo: FxHashMap<u32, u64> = FxHashMap::default();
+        self.count_rec(ctx, pieces, 0, ctx.field.grid, &mut memo)
+    }
+
+    fn count_rec(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], placed: u32, filled: Grid, memo: &mut FxHashMap<u32, u64>) -> u64 {
+        let all = if pieces.len() == 32 { u32::MAX } else { (1u32 << pieces.len()) - 1 };
+        if placed == all {
+            return 1;
+        }
+        if let Some(&v) = memo.get(&placed) {
+            return v;
+        }
+        let mut types = 0u8;
+        for (i, p) in pieces.iter().enumerate() {
+            if placed & (1 << i) == 0 {
+                types |= 1 << p.piece.index();
+            }
+        }
+        let mut total = 0u64;
+        while types != 0 {
+            let piece = Piece::from_index(types.trailing_zeros() as usize);
+            types &= types - 1;
+            let mut candidates = self.placeable_mask(ctx, pieces, placed, filled, piece);
+            while candidates != 0 {
+                let i = candidates.trailing_zeros();
+                candidates &= candidates - 1;
+                total += self.count_rec(ctx, pieces, placed | 1 << i, filled | pieces[i as usize].mask, memo);
+            }
+        }
+        memo.insert(placed, total);
+        total
+    }
+
     fn dfs(
         &mut self,
         ctx: &BuildContext,
@@ -296,7 +335,7 @@ impl Builder {
             let (cleared, cols) = match self.last_field {
                 Some((grid, cleared, cols)) if grid == filled => (cleared, cols),
                 _ => {
-                    let cleared = full_rows(filled, height);
+                    let cleared = if ctx.line_clear { full_rows(filled, height) } else { 0 };
                     let cols = Columns::from_grid(filled, height, cleared);
                     self.last_field = Some((filled, cleared, cols));
                     (cleared, cols)

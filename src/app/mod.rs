@@ -4,6 +4,7 @@ pub mod common;
 pub mod path;
 pub mod percent;
 pub mod ren;
+pub mod setup;
 pub mod util;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,6 +20,7 @@ COMMANDS:
     path      List every perfect clear buildable from the patterns
     percent   Perfect clear success rate over all sequences
     ren       Placements that keep the combo (REN) going the longest
+    setup     Every way to fill the given cells (fill / margin / free)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
     help      Show this help (use `<command> --help` for options)
 "
@@ -30,6 +32,7 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
         Some("path") => path::run(&args[1..]),
         Some("percent") => percent::run(&args[1..]),
         Some("ren" | "combo") => ren::run(&args[1..]),
+        Some("setup") => setup::run(&args[1..]),
         Some("util") => util::run(&args[1..]),
         Some("-v" | "--version" | "version") => {
             println!("tetris-finger {VERSION}");

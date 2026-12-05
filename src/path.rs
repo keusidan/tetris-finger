@@ -72,6 +72,7 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
         movement: request.movement,
         sequences: &sequences,
         use_hold: request.use_hold,
+        line_clear: true,
     };
 
     let tasks = packer.split(&counters, rayon::current_num_threads() * 32);

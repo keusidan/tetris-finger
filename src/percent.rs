@@ -50,7 +50,7 @@ impl StackGraph {
     pub fn build(field: &FieldDef, movement: &Movement, counters: &CounterFilter) -> StackGraph {
         let packer = Packer::new(field);
         let dummy = Sequences::new(Vec::new(), 0);
-        let ctx = BuildContext { field, movement, sequences: &dummy, use_hold: false };
+        let ctx = BuildContext { field, movement, sequences: &dummy, use_hold: false, line_clear: true };
         let tasks = packer.split(counters, rayon::current_num_threads() * 32);
         let parts: Vec<(usize, Vec<(Grid, u8, Grid)>)> = tasks
             .par_iter()
