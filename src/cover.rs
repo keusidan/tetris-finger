@@ -74,6 +74,8 @@ pub struct CoverOptions {
     /// Soft drops are only allowed for the last `n` pieces (0 = no limit).
     pub last_sd: u8,
     pub use_hold: bool,
+    /// T-spin modes (`-M tsm`…): how many T-spins / tetrises must be chained right from the start.
+    pub starting_b2b: u8,
     /// T-spin drop (`tsz`/`tsm`/`tss`/`tsd`/`tst`): T must spin, other pieces hard drop.
     pub tspin_drop: Option<TSpinDrop>,
 }
@@ -257,17 +259,22 @@ pub fn cover_bits(setup: &CoverSetup, movement: &Movement, dfa: &SeqDfa, options
     }
 
     // Product graph: (grid, soft drops, clears, flag).
-    type State = (Grid, u8, u8, bool);
+    type State = (Grid, u8, u8, bool, u8);
     let mut ids: FxHashMap<State, u32> = FxHashMap::default();
     let sink = 0u32;
     let mut count = 1u32;
-    let start: State = (field.grid, 0, 0, false);
+    let b2b_start = if matches!(options.mode, Mode::TSpin { .. }) {
+        options.starting_b2b
+    } else {
+        0
+    };
+    let start: State = (field.grid, 0, 0, false, b2b_start);
     ids.insert(start, count);
     count += 1;
     let mut queue = vec![start];
     let mut edges: Vec<(u32, u8, u32)> = Vec::new();
     while let Some(state) = queue.pop() {
-        let (grid, sd, cl, flag) = state;
+        let (grid, sd, cl, flag, b2b) = state;
         let id = ids[&state];
         let placed = (grid & !field.grid).count_ones() as usize / 4;
         let Some(list) = by_from.get(&grid) else { continue };
@@ -304,6 +311,16 @@ pub fn cover_bits(setup: &CoverSetup, movement: &Movement, dfa: &SeqDfa, options
                 }
             }
             let mut flag2 = flag;
+            let mut b2b2 = b2b;
+            if b2b_start > 0 && info.lines > 0 {
+                // Must keep back-to-back from the start: every clear is a T-spin or a tetris
+                // until `starting_b2b` of them have happened (solution-finder's TSpinGuard).
+                if info.tspin != TSpin::None || info.lines >= 4 {
+                    b2b2 = b2b.saturating_sub(1);
+                } else if b2b > 0 {
+                    continue;
+                }
+            }
             match options.mode {
                 Mode::Lines { min, or_pc } => {
                     if info.lines > 0 && info.lines < min && !(or_pc && info.pc) {
@@ -323,12 +340,12 @@ pub fn cover_bits(setup: &CoverSetup, movement: &Movement, dfa: &SeqDfa, options
                 }
             }
             if to == full {
-                if flag2 {
+                if flag2 && b2b2 == 0 {
                     edges.push((id, piece, sink));
                 }
                 continue;
             }
-            let next: State = (to, sd2, cl2, flag2);
+            let next: State = (to, sd2, cl2, flag2, b2b2);
             let nid = *ids.entry(next).or_insert_with(|| {
                 queue.push(next);
                 count += 1;

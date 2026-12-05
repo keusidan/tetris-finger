@@ -9,6 +9,7 @@ pub mod ren;
 pub mod setup;
 pub mod spin;
 pub mod util;
+pub mod verify;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -26,6 +27,7 @@ COMMANDS:
     ren       Placements that keep the combo (REN) going the longest
     setup     Every way to fill the given cells (fill / margin / free)
     spin      Piece sets that complete a T-spin (with roof search)
+    verify    verify kicks: fumens of the wall-kick test positions
     lut       Build / inspect the 4-line perfect-clear table (speeds up path / percent)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
     help      Show this help (use `<command> --help` for options)
@@ -43,6 +45,7 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
         Some("spin") => spin::run(&args[1..]),
         Some("util") => util::run(&args[1..]),
         Some("lut") => lut::run(&args[1..]),
+        Some("verify") => verify::run(&args[1..]),
         Some("-v" | "--version" | "version") => {
             println!("tetris-finger {VERSION}");
             Ok(())

@@ -73,17 +73,24 @@ fn parse_operation(s: &str) -> Result<Operation, String> {
     }
 }
 
-/// Field after the solution, with free cells marked, used for hole checks.
+/// solution-finder's `--exclude` test, reproduced including its quirks:
+/// * the solution field gets the `--operate` operations and then its full rows are cleared;
+/// * free cells are subtracted in their *original* coordinates, not moved with cleared rows;
+/// * `strict-holes` floods from the top row using only down / sideways moves (never up, and
+///   never straight back), visiting down before right before left.
 fn has_holes(base: &ColorField, height: usize, solution: &SetupSolution, ops: &[Operation], exclude: Exclude) -> bool {
     if exclude == Exclude::None {
         return false;
     }
     let mut f = ColorField::new(height + 8);
+    let mut free = vec![[false; WIDTH]; height];
     for y in 0..height {
         for x in 0..WIDTH {
-            // Free cells stay empty but are never counted as holes.
             f.rows[y][x] = match base.get(x, y) {
-                FREE => FREE,
+                FREE => {
+                    free[y][x] = true;
+                    EMPTY
+                }
                 FILL | MARGIN | EMPTY => EMPTY,
                 _ => GRAY,
             };
@@ -105,35 +112,42 @@ fn has_holes(base: &ColorField, height: usize, solution: &SetupSolution, ops: &[
         }
     }
     clear_solid(&mut f);
-    let solid = |f: &ColorField, x: usize, y: usize| !matches!(f.get(x, y), EMPTY | FREE);
-    let h = f.height();
+    let solid = |x: usize, y: usize| f.get(x, y) != EMPTY;
     match exclude {
         Exclude::Holes => (0..WIDTH).any(|x| {
-            let top = (0..h).rev().find(|&y| solid(&f, x, y));
-            top.is_some_and(|top| (0..top).any(|y| f.get(x, y) == EMPTY))
+            let top = (0..height).rev().find(|&y| solid(x, y));
+            top.is_some_and(|top| (0..top).any(|y| !solid(x, y) && !free[y][x]))
         }),
         Exclude::StrictHoles => {
-            let mut seen = vec![[false; WIDTH]; h];
-            let mut stack: Vec<(usize, usize)> = (0..WIDTH).filter(|&x| !solid(&f, x, h - 1)).map(|x| (x, h - 1)).collect();
-            while let Some((x, y)) = stack.pop() {
-                if seen[y][x] || solid(&f, x, y) {
-                    continue;
+            #[derive(Clone, Copy, PartialEq)]
+            enum From {
+                None,
+                Left,
+                Right,
+            }
+            fn fill(seen: &mut Vec<[bool; WIDTH]>, h: usize, x: usize, y: usize, from: From) {
+                if seen[y][x] {
+                    return;
                 }
                 seen[y][x] = true;
-                if x > 0 {
-                    stack.push((x - 1, y));
-                }
-                if x + 1 < WIDTH {
-                    stack.push((x + 1, y));
-                }
                 if y > 0 {
-                    stack.push((x, y - 1));
+                    fill(seen, h, x, y - 1, From::None);
                 }
-                if y + 1 < h {
-                    stack.push((x, y + 1));
+                if from != From::Right && x + 1 < WIDTH {
+                    fill(seen, h, x + 1, y, From::Left);
+                }
+                if from != From::Left && x > 0 {
+                    fill(seen, h, x - 1, y, From::Right);
                 }
             }
-            (0..h).any(|y| (0..WIDTH).any(|x| f.get(x, y) == EMPTY && !seen[y][x]))
+            let mut seen: Vec<[bool; WIDTH]> = (0..height)
+                .map(|y| std::array::from_fn(|x| solid(x, y)))
+                .collect();
+            for x in 0..WIDTH {
+                fill(&mut seen, height, x, height - 1, From::None);
+            }
+            // Free cells count as filled.
+            !(0..height).all(|y| (0..WIDTH).all(|x| seen[y][x] || free[y][x]))
         }
         Exclude::None => false,
     }
@@ -141,7 +155,7 @@ fn has_holes(base: &ColorField, height: usize, solution: &SetupSolution, ops: &[
 
 fn clear_solid(f: &mut ColorField) {
     let h = f.height();
-    f.rows.retain(|r| r.iter().any(|&c| matches!(c, EMPTY | FREE)));
+    f.rows.retain(|r| r.iter().any(|&c| c == EMPTY));
     f.rows.resize(h, [EMPTY; WIDTH]);
 }
 

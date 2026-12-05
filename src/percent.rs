@@ -118,7 +118,7 @@ impl StackGraph {
             .collect()
     }
 
-    fn from_parts(field: &FieldDef, parts: Vec<(usize, Vec<(Grid, u8, Grid)>)>) -> StackGraph {
+    pub fn from_parts(field: &FieldDef, parts: Vec<(usize, Vec<(Grid, u8, Grid)>)>) -> StackGraph {
         let piece_sets = parts.iter().map(|(s, _)| s).sum();
         let mut edges: Vec<(Grid, u8, Grid)> = parts.into_iter().flat_map(|(_, e)| e).collect();
         edges.par_sort_unstable();

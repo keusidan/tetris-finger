@@ -75,22 +75,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
         load_movement(&opts)?
     };
     let mode = Mode::parse(opts.get("mode").unwrap_or("normal"))?;
+    let starting_b2b = opts.int("starting-b2b")?.unwrap_or(0).clamp(0, 255) as u8;
     let options = CoverOptions {
         mode,
         max_softdrop: opts.int("max-softdrop")?.filter(|&v| v >= 0).map(|v| v.min(255) as u8),
         max_clearline: opts.int("max-clearline")?.filter(|&v| v >= 0).map(|v| v.min(255) as u8),
         last_sd: opts.int("last-sd")?.unwrap_or(0).clamp(0, 255) as u8,
         use_hold: hold,
+        starting_b2b,
         tspin_drop,
     };
-    if opts.has("starting-b2b") || opts.has("priority") {
-        log.out("Warning: --starting-b2b and --priority are not supported and are ignored");
-    }
+    let priority = opts.yes_no("priority", false)?;
 
     log.out("# Setup");
     log.out(format!("Using hold: {}", if hold { "use" } else { "avoid" }));
     log.out(format!("Drop: {}", movement.drop_type().name()));
     log.out(format!("Mode: {}", opts.get("mode").unwrap_or("normal")));
+    log.out(format!("StartingB2B: {starting_b2b}"));
+    log.out(format!("Priority: {}", if priority { "yes" } else { "no" }));
     pattern_summary(&mut log, &patterns);
     log.out("");
 
@@ -98,7 +100,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let start = std::time::Instant::now();
     let dfa = cover::sequence_dfa(&patterns);
     let total = dfa.count[0];
-    let results: Vec<Bits> = pool.install(|| setups.iter().map(|s| cover::cover_bits(s, &movement, &dfa, &options)).collect());
+    let mut results: Vec<Bits> = pool.install(|| setups.iter().map(|s| cover::cover_bits(s, &movement, &dfa, &options)).collect());
+    if priority {
+        // Only the first setup (in input order, a mirror right after its original) that builds a sequence counts.
+        let mut taken = vec![0u64; total.div_ceil(64) as usize];
+        for bits in &mut results {
+            for (w, t) in bits.words.iter_mut().zip(taken.iter_mut()) {
+                let own = *w;
+                *w = own & !*t;
+                *t |= own;
+            }
+        }
+    }
     let counts: Vec<u64> = results.iter().map(|b| b.count_range(0, total)).collect();
 
     let mut order: Vec<usize> = (0..setups.len()).collect();
