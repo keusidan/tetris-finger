@@ -165,6 +165,9 @@ impl Packer {
             on_cover(chosen);
             return;
         }
+        if !parity_feasible(empty, counter, counters) {
+            return;
+        }
         for &index in &self.by_min_cell[empty.trailing_zeros() as usize] {
             let p = &self.pieces[index as usize];
             if p.mask & filled != 0 {
@@ -233,6 +236,40 @@ impl Packer {
             pending = still;
         }
     }
+}
+
+/// Cells in even columns.
+const EVEN_COLUMNS: Grid = {
+    let mut mask: Grid = 0;
+    let mut i = 0;
+    while i < crate::field::MAX_HEIGHT * WIDTH {
+        if i % WIDTH % 2 == 0 {
+            mask |= 1 << i;
+        }
+        i += 1;
+    }
+    mask
+};
+
+/// Column parity. Count empty cells in even minus odd columns: O, S, Z and
+/// horizontal I/T cover two of each, L and J and vertical T are off by 2,
+/// vertical I by 4. (Checkerboard parity is not used: a piece spanning a row that
+/// is cleared in between changes colour pattern; columns are unaffected.)
+/// So the remaining pieces must be able to absorb the imbalance.
+#[inline]
+pub fn parity_feasible(empty: Grid, counter: PieceCounter, counters: &CounterFilter) -> bool {
+    let even = (empty & EVEN_COLUMNS).count_ones() as i32;
+    let odd = (empty & !EVEN_COLUMNS).count_ones() as i32;
+    let imbalance = (even - odd).unsigned_abs();
+    if imbalance == 0 {
+        return true;
+    }
+    let pieces = empty.count_ones() / 4;
+    let max = counters.max_counts();
+    let left = |p: Piece| (max[p.index()] as u32).saturating_sub(counter.get(p) as u32);
+    let i = left(Piece::I).min(pieces);
+    let ljt = (left(Piece::L) + left(Piece::J) + left(Piece::T)).min(pieces - i);
+    4 * i + 2 * ljt >= imbalance
 }
 
 #[derive(Clone, Debug)]

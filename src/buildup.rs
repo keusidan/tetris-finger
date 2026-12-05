@@ -124,6 +124,52 @@ impl Builder {
         None
     }
 
+    /// For a piece set that can be stacked in some order, report every move
+    /// `(field before, piece, field after)` that keeps the set completable.
+    /// Returns false when the set cannot be stacked at all.
+    pub fn stack_graph(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], emit: &mut impl FnMut(Grid, Piece, Grid)) -> bool {
+        assert!(pieces.len() <= 32, "too many pieces for one candidate");
+        self.placeable.reset(pieces.len() + 3);
+        self.completable.reset(pieces.len());
+        if !self.completable(ctx, pieces, 0, ctx.field.grid) {
+            return false;
+        }
+        let all = if pieces.len() == 32 { u32::MAX } else { (1u32 << pieces.len()) - 1 };
+        let mut seen: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        let mut stack = vec![(0u32, ctx.field.grid)];
+        seen.insert(0);
+        while let Some((placed, filled)) = stack.pop() {
+            if placed == all {
+                continue;
+            }
+            let mut types = 0u8;
+            for (i, p) in pieces.iter().enumerate() {
+                if placed & (1 << i) == 0 {
+                    types |= 1 << p.piece.index();
+                }
+            }
+            while types != 0 {
+                let piece = Piece::from_index(types.trailing_zeros() as usize);
+                types &= types - 1;
+                let mut candidates = self.placeable_mask(ctx, pieces, placed, filled, piece);
+                while candidates != 0 {
+                    let i = candidates.trailing_zeros();
+                    candidates &= candidates - 1;
+                    let next = placed | 1 << i;
+                    let next_filled = filled | pieces[i as usize].mask;
+                    if !self.completable(ctx, pieces, next, next_filled) {
+                        continue;
+                    }
+                    emit(filled, piece, next_filled);
+                    if seen.insert(next) {
+                        stack.push((next, next_filled));
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn dfs(
         &mut self,
         ctx: &BuildContext,

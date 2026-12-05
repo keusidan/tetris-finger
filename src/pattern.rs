@@ -279,6 +279,108 @@ impl Sequences {
     }
 }
 
+/// Deterministic automaton over the distinct truncated sequences of all patterns.
+///
+/// Each state is a set of [`SeqState`]s; sequences reachable from several
+/// patterns are merged, so every leaf is one distinct sequence.
+#[derive(Clone, Debug)]
+pub struct SeqDfa {
+    /// `next[state][piece]`, `u32::MAX` = no transition.
+    pub next: Vec<[u32; 7]>,
+    /// Number of distinct sequences (leaves) below each state.
+    pub count: Vec<u64>,
+    /// Number of sequences counted with duplicates (sum over patterns).
+    pub count_with_duplicates: u64,
+}
+
+pub const NO_STATE: u32 = u32::MAX;
+
+impl SeqDfa {
+    pub fn new(sequences: &Sequences) -> SeqDfa {
+        let mut ids: rustc_hash::FxHashMap<Vec<u64>, u32> = rustc_hash::FxHashMap::default();
+        let mut sets: Vec<Vec<SeqState>> = Vec::new();
+        let mut next: Vec<[u32; 7]> = Vec::new();
+        let mut root: Vec<SeqState> = sequences.roots().collect();
+        root.sort_unstable_by_key(|s| s.key());
+        root.dedup();
+        ids.insert(root.iter().map(|s| s.key()).collect(), 0);
+        sets.push(root);
+        next.push([NO_STATE; 7]);
+        let mut i = 0;
+        let mut out = [(Piece::T, sets[0][0]); 7];
+        while i < sets.len() {
+            let mut children: [Vec<SeqState>; 7] = Default::default();
+            for &state in &sets[i] {
+                let n = sequences.next(state, &mut out);
+                for &(piece, s) in &out[..n] {
+                    children[piece.index()].push(s);
+                }
+            }
+            for (p, mut child) in children.into_iter().enumerate() {
+                if child.is_empty() {
+                    continue;
+                }
+                child.sort_unstable_by_key(|s| s.key());
+                child.dedup();
+                let key: Vec<u64> = child.iter().map(|s| s.key()).collect();
+                let id = *ids.entry(key).or_insert_with(|| {
+                    sets.push(child);
+                    next.push([NO_STATE; 7]);
+                    (sets.len() - 1) as u32
+                });
+                next[i][p] = id;
+            }
+            i += 1;
+        }
+        // Children always have larger ids than their parents (BFS order), so count backwards.
+        let mut count = vec![0u64; next.len()];
+        for s in (0..next.len()).rev() {
+            let c: u64 = next[s].iter().filter(|&&t| t != NO_STATE).map(|&t| count[t as usize]).sum();
+            count[s] = if next[s].iter().all(|&t| t == NO_STATE) { 1 } else { c };
+        }
+        // With duplicates: per pattern, product of falling factorials, truncated at the limit.
+        let mut dup = 0u64;
+        for pattern in &sequences.patterns {
+            let mut left = sequences.limit;
+            let mut total = 1u64;
+            for e in &pattern.elements {
+                let set = e.set.count_ones() as u64;
+                for k in 0..(e.count as usize).min(left) {
+                    total = total.saturating_mul(set - k as u64);
+                }
+                left = left.saturating_sub(e.count as usize);
+            }
+            dup = dup.saturating_add(total);
+        }
+        SeqDfa { next, count, count_with_duplicates: dup }
+    }
+
+    pub fn is_leaf(&self, state: u32) -> bool {
+        self.next[state as usize].iter().all(|&t| t == NO_STATE)
+    }
+
+    /// The `index`-th sequence (in piece order T, I, L, J, S, Z, O) below `state`.
+    pub fn sequence_at(&self, mut state: u32, mut index: u64) -> Vec<Piece> {
+        let mut out = Vec::new();
+        while !self.is_leaf(state) {
+            for p in 0..7 {
+                let t = self.next[state as usize][p];
+                if t == NO_STATE {
+                    continue;
+                }
+                let c = self.count[t as usize];
+                if index < c {
+                    out.push(Piece::from_index(p));
+                    state = t;
+                    break;
+                }
+                index -= c;
+            }
+        }
+        out
+    }
+}
+
 /// A multiset of pieces packed in 8 bits per piece (top bit of each lane is a guard).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct PieceCounter(pub u64);
@@ -356,6 +458,12 @@ impl CounterFilter {
             filter.table = Some(table);
         }
         filter
+    }
+
+    /// Largest count of each piece over all allowed multisets.
+    #[inline]
+    pub fn max_counts(&self) -> &[u8; 7] {
+        &self.max
     }
 
     #[inline]

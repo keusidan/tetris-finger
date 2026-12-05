@@ -11,10 +11,13 @@
 //! * [`path`] — the `path` command
 
 pub mod buildup;
+pub mod colorfield;
 pub mod field;
+pub mod fumen;
 pub mod kicks;
 pub mod pack;
 pub mod path;
+pub mod percent;
 pub mod pattern;
 pub mod piece;
 pub mod reach;

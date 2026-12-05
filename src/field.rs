@@ -123,7 +123,14 @@ impl FieldDef {
                 grid |= bit(x, i);
             }
         }
-        let field = FieldDef { height, grid };
+        FieldDef::from_grid(grid, height)
+    }
+
+    pub fn from_grid(grid: Grid, height: usize) -> Result<FieldDef, String> {
+        if !(1..=10).contains(&height) {
+            return Err(format!("Clear-Line should be 1 <= line <= 10: line={height}"));
+        }
+        let field = FieldDef { height, grid: grid & area_mask(height) };
         if !field.empty_cells().is_multiple_of(4) {
             return Err(format!(
                 "Empty block in field should be multiples of 4: EmptyCount={}",
