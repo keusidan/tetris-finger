@@ -65,7 +65,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let patterns = load_patterns(&opts)?;
     let hold = use_hold(&opts)?;
-    let movement = load_movement(&opts)?;
+    let tspin_drop = opts.get("drop").and_then(cover::TSpinDrop::parse);
+    let movement = if tspin_drop.is_some() {
+        tetris_finger::reach::Movement::new(
+            tetris_finger::kicks::RotationSystem::load(opts.get("kicks").unwrap_or("srs"))?,
+            tetris_finger::reach::DropType::Softdrop,
+        )?
+    } else {
+        load_movement(&opts)?
+    };
     let mode = Mode::parse(opts.get("mode").unwrap_or("normal"))?;
     let options = CoverOptions {
         mode,
@@ -73,6 +81,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         max_clearline: opts.int("max-clearline")?.filter(|&v| v >= 0).map(|v| v.min(255) as u8),
         last_sd: opts.int("last-sd")?.unwrap_or(0).clamp(0, 255) as u8,
         use_hold: hold,
+        tspin_drop,
     };
     if opts.has("starting-b2b") || opts.has("priority") {
         log.out("Warning: --starting-b2b and --priority are not supported and are ignored");

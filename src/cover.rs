@@ -74,6 +74,27 @@ pub struct CoverOptions {
     /// Soft drops are only allowed for the last `n` pieces (0 = no limit).
     pub last_sd: u8,
     pub use_hold: bool,
+    /// T-spin drop (`tsz`/`tsm`/`tss`/`tsd`/`tst`): T must spin, other pieces hard drop.
+    pub tspin_drop: Option<TSpinDrop>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TSpinDrop {
+    pub min_lines: u8,
+    pub mini: bool,
+}
+
+impl TSpinDrop {
+    pub fn parse(s: &str) -> Option<TSpinDrop> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "tsz" | "tspin0" => TSpinDrop { min_lines: 0, mini: true },
+            "tsm" | "tspinm" => TSpinDrop { min_lines: 1, mini: true },
+            "tss" | "tspin1" => TSpinDrop { min_lines: 1, mini: false },
+            "tsd" | "tspin2" => TSpinDrop { min_lines: 2, mini: false },
+            "tst" | "tspin3" => TSpinDrop { min_lines: 3, mini: false },
+            _ => return None,
+        })
+    }
 }
 
 fn mirror_placement(p: &Placement) -> Placement {
@@ -251,6 +272,20 @@ pub fn cover_bits(setup: &CoverSetup, movement: &Movement, dfa: &SeqDfa, options
         let placed = (grid & !field.grid).count_ones() as usize / 4;
         let Some(list) = by_from.get(&grid) else { continue };
         for &(piece, to, info) in list {
+            if let Some(td) = options.tspin_drop {
+                if piece == Piece::T as u8 {
+                    let spin_ok = match info.tspin {
+                        TSpin::Regular => true,
+                        TSpin::Mini => td.mini,
+                        TSpin::None => false,
+                    };
+                    if !spin_ok || info.lines < td.min_lines {
+                        continue;
+                    }
+                } else if info.softdrop {
+                    continue;
+                }
+            }
             let mut sd2 = sd;
             let mut cl2 = cl;
             if info.softdrop {
