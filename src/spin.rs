@@ -338,7 +338,26 @@ fn search_rows(
             sets.push(key);
         });
         for set in sets {
-            if seen.insert(set.clone()) && incidental(s, t, rows | extra, fill_rows, &set) {
+            if !seen.insert(set.clone()) || !incidental(s, t, rows | extra, fill_rows, &set) {
+                continue;
+            }
+            // solution-finder adds corner (wall) pieces only while the fill pieces alone leave
+            // fewer than three corners.
+            let (line_part, wall_part): (Vec<u32>, Vec<u32>) =
+                set.iter().partition(|&&i| s.masks[i as usize] & base_required != 0);
+            if !wall_part.is_empty() {
+                let grid = line_part.iter().fold(field, |g, &i| g | s.masks[i as usize]);
+                let cols = Columns::from_grid(grid, height, extra);
+                let t_now = visible(t, height, extra);
+                let corners = [(-1, 1), (1, 1), (1, -1), (-1, -1)]
+                    .iter()
+                    .filter(|&&(dx, dy)| cols.is_filled(t_now.x as i32 + dx, t_now.y as i32 + dy))
+                    .count();
+                if corners >= 3 {
+                    continue;
+                }
+            }
+            {
                 classify(s, builder, t, rows, extra, &set, avail, out);
             }
         }
@@ -433,6 +452,20 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         found
     };
 
+    // solution-finder's wall stage: when the fill pieces alone leave fewer than three T
+    // corners, the corner that stays empty is closed to the roof pieces.
+    let forbidden = {
+        let row_cells = row_mask(rows | extra, height) & !field & !t_mask;
+        let line_grid = set.iter().filter(|&&i| s.masks[i as usize] & row_cells != 0).fold(field, |g, &i| g | s.masks[i as usize]);
+        let all_grid = filled;
+        let cells = corner_cells(t, extra, height);
+        let count = |g: Grid| cells.iter().filter(|c| c.map_or(true, |b| g & b != 0)).count();
+        if count(line_grid) >= 3 {
+            0
+        } else {
+            cells.iter().flatten().filter(|&&b| all_grid & b == 0).fold(0, |m, &b| m | b)
+        }
+    };
     for (scaffold, order) in variants {
         let mut left = remaining;
         for p in &scaffold {
@@ -450,11 +483,19 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
             out.push(unbuildable());
             continue;
         }
-        let max_roof = req.max_roof.unwrap_or(usize::MAX).min(left.total() as usize);
+        // solution-finder counts every piece used so far (fill, scaffold and the T) against
+        // `--max-roof`: the first roof piece is always allowed, a further one only while
+        // pieces + roofs < max-roof.
+        let used = fill.len() + scaffold.len() + 1;
+        let max_roof = match req.max_roof {
+            None => left.total() as usize,
+            Some(0) => 0,
+            Some(m) => m.saturating_sub(used + 1).max(1).min(left.total() as usize),
+        };
         if req.search_roof && max_roof > 0 {
             let mut done: Vec<Placement> = fill.clone();
             done.extend_from_slice(&scaffold);
-            let roofs = search_roof(s, builder, t, base, extra, &done, left, max_roof);
+            let roofs = search_roof(s, builder, t, base, extra, &done, left, max_roof, forbidden);
             if !roofs.is_empty() {
                 for (roof, order, kind, name) in roofs {
                     out.push(make(Mark::Spin, &scaffold, roof, order, kind, name));
@@ -464,6 +505,28 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         }
         out.push(make(Mark::NoT, &scaffold, Vec::new(), order, TSpin::None, TSpinName::Regular));
     }
+}
+
+/// The four cells diagonal to the T centre, with the rows in `extra` skipped; `None` when the
+/// corner is a wall or the floor (always filled).
+fn corner_cells(t: &Placement, extra: u16, height: usize) -> Vec<Option<Grid>> {
+    [(-1i32, 1i32), (1, 1), (1, -1), (-1, -1)]
+        .iter()
+        .filter_map(|&(dx, dy)| {
+            let cx = t.x as i32 + dx;
+            let mut cy = t.y as i32 + dy;
+            while (0..height as i32).contains(&cy) && extra & (1 << cy) != 0 {
+                cy += dy;
+            }
+            if !(0..WIDTH as i32).contains(&cx) || cy < 0 {
+                Some(None)
+            } else if cy < height as i32 {
+                Some(Some(bit(cx as usize, cy as usize)))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// `p` as seen after `cleared` rows are gone.
@@ -585,6 +648,7 @@ fn search_roof(
     done: &[Placement],
     remaining: PieceCounter,
     max_roof: usize,
+    forbidden: Grid,
 ) -> Vec<Roofed> {
     let height = s.req.height;
     let t_mask = mask_of(t);
@@ -592,7 +656,7 @@ fn search_roof(
     // Roof pieces must come close to the T (kicks reach at most 2 cells).
     let near = |p: &Placement| p.cells().iter().any(|&(x, y)| (x as i32 - t.x as i32).abs() <= 4 && y as i32 >= t_bottom);
     let candidates: Vec<Placement> =
-        all_placements(height, filled | t_mask, |p| remaining.get(p) > 0).into_iter().filter(near).collect();
+        all_placements(height, filled | t_mask | forbidden, |p| remaining.get(p) > 0).into_iter().filter(near).collect();
 
     // Every inclusion-minimal roof: a set that works is not extended further (any
     // extra piece would be unnecessary).
