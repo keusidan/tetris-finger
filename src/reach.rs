@@ -44,6 +44,14 @@ impl DropType {
     }
 }
 
+/// T-spin kind of a T placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TSpin {
+    None,
+    Mini,
+    Regular,
+}
+
 /// Reachable axis positions for one piece: `pos[rotation][x]` bit `y`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReachMap {
@@ -283,6 +291,58 @@ impl Movement {
     #[inline]
     pub fn on_ground(cols: &Columns, placement: &Placement) -> bool {
         placement.cells().iter().any(|&(x, y)| cols.is_filled(x as i32, y as i32 - 1))
+    }
+
+    /// T-spin kind when a T locks at `placement`: three corners filled and the last move
+    /// can be a rotation (from a reachable position, using the first kick that fits).
+    /// Both front corners filled, or the 1x2 kick, makes it a regular T-spin.
+    pub fn tspin(&self, cols: &Columns, placement: &Placement, height: usize, map: &mut Option<ReachMap>) -> TSpin {
+        if placement.piece != Piece::T || self.hard_only(Piece::T) {
+            return TSpin::None;
+        }
+        let (x, y) = (placement.x as i32, placement.y as i32);
+        let filled = |dx: i32, dy: i32| cols.is_filled(x + dx, y + dy);
+        let corners = [(-1, 1), (1, 1), (1, -1), (-1, -1)];
+        if corners.iter().filter(|&&(dx, dy)| filled(dx, dy)).count() < 3 {
+            return TSpin::None;
+        }
+        let map = map.get_or_insert_with(|| self.reach_map(cols, Piece::T, height));
+        let target_free = Self::free_map(cols, Piece::T, placement.rotation);
+        let fits = |px: i32, py: i32| {
+            (0..WIDTH as i32).contains(&px) && (0..32).contains(&py) && target_free[px as usize] & (1 << py) != 0
+        };
+        let mut spun = false;
+        let mut big_kick = false;
+        for &direction in &self.directions {
+            let Some(from) = Rotation::ALL.into_iter().find(|&r| direction.apply(r) == placement.rotation) else {
+                continue;
+            };
+            let kicks = self.system.kicks(Piece::T, from, direction);
+            for (k, &(kx, ky)) in kicks.iter().enumerate() {
+                let (sx, sy) = (x - kx as i32, y - ky as i32);
+                if !map.contains_exact(from, sx, sy) {
+                    continue;
+                }
+                // Earlier kicks from the source must not fit.
+                if kicks[..k].iter().any(|&(ex, ey)| fits(sx + ex as i32, sy + ey as i32)) {
+                    continue;
+                }
+                spun = true;
+                if kx.abs() == 1 && ky.abs() == 2 {
+                    big_kick = true;
+                }
+            }
+        }
+        if !spun {
+            return TSpin::None;
+        }
+        let front = match placement.rotation {
+            Rotation::Spawn => [(-1, 1), (1, 1)],
+            Rotation::Right => [(1, 1), (1, -1)],
+            Rotation::Reverse => [(-1, -1), (1, -1)],
+            Rotation::Left => [(-1, 1), (-1, -1)],
+        };
+        if front.iter().all(|&(dx, dy)| filled(dx, dy)) || big_kick { TSpin::Regular } else { TSpin::Mini }
     }
 
     /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?

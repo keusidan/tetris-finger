@@ -129,7 +129,7 @@ impl Builder {
     /// For a piece set that can be stacked in some order, report every move
     /// `(field before, piece, field after)` that keeps the set completable.
     /// Returns false when the set cannot be stacked at all.
-    pub fn stack_graph(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], emit: &mut impl FnMut(Grid, Piece, Grid)) -> bool {
+    pub fn stack_graph(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], emit: &mut impl FnMut(Grid, &PackPiece, Grid)) -> bool {
         assert!(pieces.len() <= 32, "too many pieces for one candidate");
         self.placeable.reset(pieces.len() + 3);
         self.completable.reset(pieces.len());
@@ -162,7 +162,7 @@ impl Builder {
                     if !self.completable(ctx, pieces, next, next_filled) {
                         continue;
                     }
-                    emit(filled, piece, next_filled);
+                    emit(filled, pieces[i as usize], next_filled);
                     if seen.insert(next) {
                         stack.push((next, next_filled));
                     }

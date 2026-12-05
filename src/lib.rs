@@ -12,6 +12,7 @@
 
 pub mod buildup;
 pub mod colorfield;
+pub mod cover;
 pub mod field;
 pub mod fumen;
 pub mod kicks;

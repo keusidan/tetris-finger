@@ -1,6 +1,7 @@
 //! Command-line front end.
 
 pub mod common;
+pub mod cover;
 pub mod path;
 pub mod percent;
 pub mod ren;
@@ -19,6 +20,7 @@ USAGE:
 COMMANDS:
     path      List every perfect clear buildable from the patterns
     percent   Perfect clear success rate over all sequences
+    cover     Which sequences can build each given setup (fumen)
     ren       Placements that keep the combo (REN) going the longest
     setup     Every way to fill the given cells (fill / margin / free)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
@@ -31,6 +33,7 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("path") => path::run(&args[1..]),
         Some("percent") => percent::run(&args[1..]),
+        Some("cover") => cover::run(&args[1..]),
         Some("ren" | "combo") => ren::run(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("util") => util::run(&args[1..]),

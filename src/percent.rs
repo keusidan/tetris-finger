@@ -46,6 +46,21 @@ impl StackGraph {
         &self.targets[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 
+    /// A graph from explicit edges `(from, piece, to)` over node ids `0..nodes`.
+    pub fn from_edges(nodes: usize, start: u32, full: u32, mut edges: Vec<(u32, u8, u32)>) -> StackGraph {
+        edges.sort_unstable();
+        edges.dedup();
+        let mut offsets = vec![0u32; nodes * 8 + 1];
+        for &(a, p, _) in &edges {
+            offsets[a as usize * 8 + p as usize + 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let targets = edges.iter().map(|&(_, _, b)| b).collect();
+        StackGraph { grids: Vec::new(), offsets, targets, start, full, piece_sets: 1 }
+    }
+
     /// Build the graph for perfect clears of `field` using piece multisets allowed by `counters`.
     pub fn build(field: &FieldDef, movement: &Movement, counters: &CounterFilter) -> StackGraph {
         let packer = Packer::new(field);
@@ -59,7 +74,7 @@ impl StackGraph {
                 let mut sets = 0;
                 packer.search(task, counters, &mut |chosen| {
                     let pieces: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                    if builder.stack_graph(&ctx, &pieces, &mut |from, piece, to| edges.push((from, piece as u8, to))) {
+                    if builder.stack_graph(&ctx, &pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
                         sets += 1;
                     }
                 });
@@ -275,6 +290,51 @@ impl Eval<'_> {
     }
 }
 
+/// Successful sequences (bitset over the automaton's leaves) for reaching `graph.full`.
+pub fn evaluate(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits {
+    let total = dfa.count[0];
+    let mut success = Bits::zeros(total);
+    if graph.start == NONE || graph.full == NONE {
+        return success;
+    }
+    let mut prefixes: Vec<Vec<u8>> = Vec::new();
+    if dfa.is_leaf(0) {
+        prefixes.push(Vec::new());
+    } else {
+        for a in 0..7u8 {
+            let qa = dfa.next[0][a as usize];
+            if qa == NO_STATE {
+                continue;
+            }
+            if dfa.is_leaf(qa) {
+                prefixes.push(vec![a]);
+                continue;
+            }
+            for b in 0..7u8 {
+                if dfa.next[qa as usize][b as usize] != NO_STATE {
+                    prefixes.push(vec![a, b]);
+                }
+            }
+        }
+    }
+    let parts: Vec<(Vec<u8>, Bits)> = prefixes
+        .into_par_iter()
+        .map(|prefix| {
+            let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
+            let len = eval.prefix_count(0, &prefix);
+            let mut bits = Bits::zeros(len);
+            eval.solve_into(graph.start, NO_HOLD, 0, &prefix, &mut bits, 0);
+            (prefix, bits)
+        })
+        .collect();
+    for (prefix, bits) in parts {
+        let pieces: Vec<Piece> = prefix.iter().map(|&p| Piece::from_index(p as usize)).collect();
+        let (_, offset) = prefix_position(dfa, &pieces).expect("prefix exists");
+        success.or_at(&bits, offset);
+    }
+    success
+}
+
 pub struct PercentRequest<'a> {
     pub field: &'a FieldDef,
     pub patterns: Vec<Pattern>,
@@ -350,45 +410,7 @@ pub fn run(request: &PercentRequest) -> Result<PercentResult, String> {
     let counters = CounterFilter::new(sequences.maximal_counters());
     let graph = StackGraph::build(request.field, request.movement, &counters);
 
-    let total = dfa.count[0];
-    let mut success = Bits::zeros(total);
-    if graph.start != NONE {
-        // Parallel tasks: one per prefix of up to two pieces.
-        let mut prefixes: Vec<Vec<u8>> = Vec::new();
-        for a in 0..7u8 {
-            let qa = dfa.next[0][a as usize];
-            if qa == NO_STATE {
-                continue;
-            }
-            if dfa.is_leaf(qa) {
-                prefixes.push(vec![a]);
-                continue;
-            }
-            for b in 0..7u8 {
-                if dfa.next[qa as usize][b as usize] != NO_STATE {
-                    prefixes.push(vec![a, b]);
-                }
-            }
-        }
-        if dfa.is_leaf(0) {
-            prefixes = vec![Vec::new()];
-        }
-        let parts: Vec<(Vec<u8>, Bits)> = prefixes
-            .into_par_iter()
-            .map(|prefix| {
-                let mut eval = Eval { graph: &graph, dfa: &dfa, use_hold: request.use_hold, memo: FxHashMap::default() };
-                let len = eval.prefix_count(0, &prefix);
-                let mut bits = Bits::zeros(len);
-                eval.solve_into(graph.start, NO_HOLD, 0, &prefix, &mut bits, 0);
-                (prefix, bits)
-            })
-            .collect();
-        for (prefix, bits) in parts {
-            let pieces: Vec<Piece> = prefix.iter().map(|&p| Piece::from_index(p as usize)).collect();
-            let (_, offset) = prefix_position(&dfa, &pieces).expect("prefix exists");
-            success.or_at(&bits, offset);
-        }
-    }
+    let success = evaluate(&graph, &dfa, request.use_hold);
 
     Ok(PercentResult {
         dfa,
