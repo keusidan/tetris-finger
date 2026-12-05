@@ -11,6 +11,7 @@
 
 use crate::buildup::{BuildContext, Builder};
 use crate::field::{FieldDef, Grid, area_mask};
+use crate::lut::Lut;
 use crate::pack::{PackPiece, Packer};
 use crate::path::piece_counts;
 use crate::pattern::{CounterFilter, NO_STATE, Pattern, SeqDfa, Sequences};
@@ -62,19 +63,51 @@ impl StackGraph {
     }
 
     /// Build the graph for perfect clears of `field` using piece multisets allowed by `counters`.
-    pub fn build(field: &FieldDef, movement: &Movement, counters: &CounterFilter) -> StackGraph {
+    pub fn build(field: &FieldDef, movement: &Movement, counters: &CounterFilter, lut: Option<&Lut>) -> Result<StackGraph, String> {
         let packer = Packer::new(field);
         let dummy = Sequences::new(Vec::new(), 0);
         let ctx = BuildContext { field, movement, sequences: &dummy, use_hold: false, line_clear: true };
+        let need = field.empty_cells() as usize / 4;
+        let lut = lut.filter(|l| l.pieces == need && l.applies(field, movement));
+        let parts: Vec<(usize, Vec<(Grid, u8, Grid)>)> = if let Some(lut) = lut {
+            lut.check_packer(&packer)?;
+            lut.sets(counters)
+                .fold(
+                    || (Builder::new(), 0usize, Vec::new()),
+                    |(mut builder, mut sets, mut edges), set| {
+                        let pieces: Vec<&PackPiece> = set.iter().map(|&i| &packer.pieces[i as usize]).collect();
+                        if builder.stack_graph(&ctx, &pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
+                            sets += 1;
+                        }
+                        if edges.len() > 1 << 20 {
+                            edges.sort_unstable();
+                            edges.dedup();
+                        }
+                        (builder, sets, edges)
+                    },
+                )
+                .map(|(_, sets, mut edges)| {
+                    edges.sort_unstable();
+                    edges.dedup();
+                    (sets, edges)
+                })
+                .collect()
+        } else {
+            Self::search_parts(&packer, &ctx, counters)
+        };
+        Ok(Self::from_parts(field, parts))
+    }
+
+    fn search_parts(packer: &Packer, ctx: &BuildContext, counters: &CounterFilter) -> Vec<(usize, Vec<(Grid, u8, Grid)>)> {
         let tasks = packer.split(counters, rayon::current_num_threads() * 32);
-        let parts: Vec<(usize, Vec<(Grid, u8, Grid)>)> = tasks
+        tasks
             .par_iter()
             .map_init(Builder::new, |builder, task| {
                 let mut edges = Vec::new();
                 let mut sets = 0;
                 packer.search(task, counters, &mut |chosen| {
                     let pieces: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                    if builder.stack_graph(&ctx, &pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
+                    if builder.stack_graph(ctx, &pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
                         sets += 1;
                     }
                 });
@@ -82,7 +115,10 @@ impl StackGraph {
                 edges.dedup();
                 (sets, edges)
             })
-            .collect();
+            .collect()
+    }
+
+    fn from_parts(field: &FieldDef, parts: Vec<(usize, Vec<(Grid, u8, Grid)>)>) -> StackGraph {
         let piece_sets = parts.iter().map(|(s, _)| s).sum();
         let mut edges: Vec<(Grid, u8, Grid)> = parts.into_iter().flat_map(|(_, e)| e).collect();
         edges.par_sort_unstable();
@@ -340,6 +376,8 @@ pub struct PercentRequest<'a> {
     pub patterns: Vec<Pattern>,
     pub use_hold: bool,
     pub movement: &'a Movement,
+    /// Precomputed sets for the empty field, used when it applies.
+    pub lut: Option<&'a Lut>,
 }
 
 pub struct PercentResult {
@@ -408,7 +446,7 @@ pub fn run(request: &PercentRequest) -> Result<PercentResult, String> {
     let sequences = Sequences::new(request.patterns.clone(), pop);
     let dfa = SeqDfa::new(&sequences);
     let counters = CounterFilter::new(sequences.maximal_counters());
-    let graph = StackGraph::build(request.field, request.movement, &counters);
+    let graph = StackGraph::build(request.field, request.movement, &counters, request.lut)?;
 
     let success = evaluate(&graph, &dfa, request.use_hold);
 

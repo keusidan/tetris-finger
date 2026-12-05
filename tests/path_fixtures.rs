@@ -84,7 +84,7 @@ fn check_fixture(dir: &Path) {
             .to_owned()
     };
     let movement = Movement::new(RotationSystem::srs(), DropType::parse(&option("drop")).unwrap()).unwrap();
-    let request = PathRequest { field: &field, patterns, use_hold: option("hold") == "use", movement: &movement };
+    let request = PathRequest { field: &field, patterns, use_hold: option("hold") == "use", movement: &movement, lut: None };
     let result = run(&request).unwrap();
 
     let ours: BTreeSet<Solution> = result.solutions.iter().map(|s| replay(&field, &s.operations)).collect();

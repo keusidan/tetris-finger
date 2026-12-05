@@ -2,6 +2,7 @@
 
 use crate::buildup::{BuildContext, Builder, operations};
 use crate::field::FieldDef;
+use crate::lut::Lut;
 use crate::pack::{PackPiece, Packer};
 use crate::pattern::{CounterFilter, Pattern, Sequences};
 use crate::piece::Placement;
@@ -14,6 +15,8 @@ pub struct PathRequest<'a> {
     pub patterns: Vec<Pattern>,
     pub use_hold: bool,
     pub movement: &'a Movement,
+    /// Precomputed sets for the empty field, used when it applies.
+    pub lut: Option<&'a Lut>,
 }
 
 /// One perfect clear: the piece operations in a valid build order.
@@ -35,6 +38,8 @@ pub struct PathStats {
     pub pop_count: usize,
     pub candidates: usize,
     pub search_time: Duration,
+    /// The LUT answered the tiling part of the search.
+    pub used_lut: bool,
 }
 
 pub struct PathResult {
@@ -75,6 +80,25 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
         line_clear: true,
     };
 
+    let lut = request.lut.filter(|l| l.pieces == need && l.applies(request.field, request.movement));
+    if let Some(lut) = lut {
+        lut.check_packer(&packer)?;
+        let found: Vec<Option<Solution>> = lut
+            .sets(&counters)
+            .map_init(Builder::new, |builder, set| {
+                let pieces: Vec<&PackPiece> = set.iter().map(|&i| &packer.pieces[i as usize]).collect();
+                builder.find_order(&ctx, &pieces).map(|order| Solution { operations: operations(request.field, &pieces, &order) })
+            })
+            .collect();
+        let candidates = found.len();
+        let mut solutions: Vec<Solution> = found.into_iter().flatten().collect();
+        solutions.sort();
+        return Ok(PathResult {
+            solutions,
+            stats: PathStats { need_pieces: need, pop_count: pop, candidates, search_time: start.elapsed(), used_lut: true },
+        });
+    }
+
     let tasks = packer.split(&counters, rayon::current_num_threads() * 32);
     let results: Vec<(usize, Vec<Solution>)> = tasks
         .par_iter()
@@ -98,6 +122,6 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
 
     Ok(PathResult {
         solutions,
-        stats: PathStats { need_pieces: need, pop_count: pop, candidates, search_time: start.elapsed() },
+        stats: PathStats { need_pieces: need, pop_count: pop, candidates, search_time: start.elapsed(), used_lut: false },
     })
 }

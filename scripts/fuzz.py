@@ -130,13 +130,13 @@ def main():
         fp = os.path.join(d, "field.txt")
         open(fp, "w").write(field_text(grid, height))
         common = ["path", "--field-path", fp, "-p", patterns, "--hold", hold, "--drop", drop, "--kicks", kicks,
-                  "--format", "csv", "--key", "none", "--max-layer", "1"]
-        jp, jt = run(["java", "-jar", jar] + common + ["--output-base", os.path.join(d, "java"), "--log-path", os.path.join(d, "java.log")], 600)
+                  "--key", "none", "--max-layer", "1"]
+        jp, jt = run(["java", "-jar", jar] + common + ["--format", "csv", "--output-base", os.path.join(d, "java"), "--log-path", os.path.join(d, "java.log")], 600)
         rp, rt = run([TF] + common + ["--output-base", os.path.join(d, "rust"), "--log-path", os.path.join(d, "rust.log")], 600)
         tj += jt
         tr += rt
         jc = os.path.join(d, "java_unique.csv")
-        rc = os.path.join(d, "rust_unique.csv")
+        rc = os.path.join(d, "rust_unique.txt")
         if not os.path.exists(jc):
             # Java refused the input; Rust must refuse too.
             same = not os.path.exists(rc) or rp.returncode != 0

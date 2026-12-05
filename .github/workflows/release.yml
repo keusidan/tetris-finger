@@ -1,0 +1,121 @@
+name: release
+
+# Every push to main: test, build binaries, build (or reuse) the 4-line perfect-clear
+# LUT, check the fumen output with knewjade/tetris-fumen, and publish a GitHub release.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: tetris-finger
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: tetris-finger.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: tetris-finger
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          name=tetris-finger-${{ matrix.target }}
+          mkdir -p "$name"
+          cp "target/release/${{ matrix.exe }}" README.md LICENSE "$name/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "dist/$name.zip" "$name" > /dev/null
+          else
+            tar czf "dist/$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/*
+
+  lut:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      # The table only changes when the tiling / stacking code changes.
+      - name: Restore LUT
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: 4linepc.lut.gz
+          key: lut-4line-${{ hashFiles('src/lut.rs', 'src/pack.rs', 'src/buildup.rs', 'src/reach.rs', 'src/kicks.rs', 'src/piece.rs', 'src/field.rs', 'src/pattern.rs') }}
+      - name: Build LUT
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ./target/release/tetris-finger lut build -o 4linepc.lut.gz
+      - name: Check LUT
+        run: ./target/release/tetris-finger lut info 4linepc.lut.gz
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check path output (LUT = search, fumens valid by tetris-fumen)
+        run: |
+          printf '4\n__________\n__________\n__________\n__________\n' > empty4.txt
+          ./target/release/tetris-finger path -fp empty4.txt -p 'TIJLOSZ,TIJ' --lut 4linepc.lut.gz -o lut.txt -lp /dev/null
+          ./target/release/tetris-finger path -fp empty4.txt -p 'TIJLOSZ,TIJ' --lut none -o search.txt -lp /dev/null
+          python3 scripts/compare.py empty4.txt lut_unique.txt search_unique.txt --sequence TIJLOSZTIJ
+          npm install --prefix scripts --no-save tetris-fumen@1.1.3
+          NODE_PATH=scripts/node_modules node scripts/verify_fumen.js lut_unique.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lut
+          path: 4linepc.lut.gz
+          compression-level: 0
+
+  release:
+    needs: [build, lut]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v${version}-${GITHUB_RUN_NUMBER}"
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat > notes.md <<NOTES
+          Built from ${GITHUB_SHA::7} on main.
+
+          - \`tetris-finger-*\`: binaries (Linux x86_64 / Windows x86_64 / macOS arm64)
+          - \`4linepc.lut.gz\`: 4-line perfect-clear table for an empty field (every 10-piece set that
+            tiles it and can be stacked in some order). Put it next to the executable or in the
+            working directory, or pass \`--lut 4linepc.lut.gz\`; \`path\` and \`percent\` then skip the
+            tiling search for an empty 4-line field.
+          NOTES
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "tetris-finger $tag" --notes-file notes.md --latest

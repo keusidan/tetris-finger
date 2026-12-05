@@ -3,23 +3,25 @@
 [solution-finder](https://github.com/knewjade/solution-finder)（knewjade 氏, MIT）を Rust で書き直したものです。
 速度を最優先にしています。**コマンド名とオプションは solution-finder と互換**で、
 `java -jar sfinder.jar <command> ...` を `tetris-finger <command> ...` に置き換えれば動きます。
-出力ファイルの形式は `path` の CSV 以外は独自です（内容は同じ情報を含みます）。
+出力ファイルの形式は独自です。CSV は廃止し、手順は**テト譜（v115@…）**で出力します。
 
 | コマンド | 内容 | solution-finder との一致 |
 |---|---|---|
-| `path` | パターンから組めるパフェ手順をすべて列挙 | 解の集合が一致（fuzz テスト） |
+| `path` | パターンから組めるパフェ手順をすべて列挙（テト譜出力） | 解の集合が一致（fuzz テスト） |
 | `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン | 成功率・ツリーが一致 |
 | `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | ドキュメントの例 8 件中 7 件一致 |
 | `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致 |
 | `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
 | `ren` (`combo`) | REN を最も長く続ける置き方 | 最大 REN 数が一致 |
+| `lut` | 4 ライン PC の表の作成・確認 | （独自） |
 | `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | `util seq` は一致 |
 
 ## 使い方
 
 ```bash
 cargo build --release
-./target/release/tetris-finger path -t v115@... -p 'LJITZSTSJZ' -o output/path.csv
+./target/release/tetris-finger path -t v115@... -p 'LJITZSTSJZ' -o output/path
+# => output/path_unique.txt（1 行 1 解のテト譜）
 ./target/release/tetris-finger percent -t v115@... -p '*p7' -c 4
 ./target/release/tetris-finger spin -t v115@zgD8FeE8EeF8DeG8CeH8LeAgH -p '*p7' -ft 4
 ./target/release/tetris-finger <command> --help   # オプション一覧
@@ -39,8 +41,33 @@ cargo build --release
 | `-th, --threads` | スレッド数（0 以下で全コア） |
 | `-lp, --log-path` | ログファイル |
 
-`path` の CSV は `ミノ,回転,x,y` を組み立て順に `;` で並べたものです（座標はそのミノを置く時点の盤面基準）。
-solution-finder と違い、**入力パターンのミノ順（ホールド込み）で実際に組める順**で出力します。
+`path` の出力 `<出力名>_unique.txt` は 1 行に 1 解のテト譜です。1 ページ目が初期盤面と最初のミノで、
+以降 1 ページ 1 ミノずつ組み立て順に置かれ、ページ間でライン消去されます。
+組み立て順は solution-finder と違い、**入力パターンのミノ順（ホールド込み）で実際に組める順**です。
+`--format csv` は廃止しました。プログラムで手順を読みたいときは
+`tetris-finger util fumen -M ops -fp <出力ファイル>` で `ミノ,回転,x,y;...` に変換できます。
+出力のテト譜は CI で [knewjade/tetris-fumen](https://github.com/knewjade/tetris-fumen) を使って
+デコードし、各ミノが置けてパフェになることを確認しています（`scripts/verify_fumen.js`）。
+
+### 4 ライン PC の LUT（ダウンロード）
+
+[Releases](https://github.com/keusidan/tetris-finger/releases/latest) から `4linepc.lut.gz` をダウンロードできます。
+空の 4 段盤面を 10 ミノで埋め、何らかの順で積める組（23,737,025 組）をすべて収録した表です。
+実行ファイルと同じフォルダかカレントディレクトリに置くか `--lut 4linepc.lut.gz` を指定すると、
+`path` と `percent` は空の 4 段盤面（SRS、ソフトドロップ / ハードドロップ）で埋め方の探索を省略します
+（`--lut none` で無効）。結果は表なしの探索と同じです。
+
+| ケース（空の 4 段） | 表なし | 表あり |
+|---|---|---|
+| `path -p '*p7,*p4'` | 21.5 s | 7.8 s |
+| `percent -p 'L,*p7,*p2' -H avoid` | 17.3 s | 8.1 s |
+
+自分で作る場合は `tetris-finger lut build -o 4linepc.lut.gz`（12 スレッドで約 4 分）。
+
+### リリース
+
+`main` に push すると GitHub Actions（`.github/workflows/release.yml`）が、テスト・各 OS のバイナリ作成・
+LUT の作成（探索コードが変わったときだけ作り直し）・テト譜の検証を行い、Release を公開します。
 
 ### `spin` について
 
@@ -85,6 +112,7 @@ src/
   spin.rs     spin: T 位置ごとの完全被覆 → 足場 → 屋根 → 必要性の確認
   ren.rs      ren: (盤面, 位置, ホールド) をメモ化した最長 REN 探索
   fumen.rs    テト譜（v115）のエンコード・デコード
+  lut.rs      空盤面のパフェ組の表（LUT）の作成・読み込み
   app/        コマンドライン（オプション解析・出力）
 ```
 
@@ -126,12 +154,12 @@ L/J と縦 T は ±2、縦 I は ±4）を `pack.rs` の枝刈りに入れてい
 ## 検証
 
 `scripts/` に solution-finder（Java）との差分テストがあります。
-CSV を元座標のミノ配置の集合に戻して比較し、各手順が合法（重なりなし・接地・
+出力（solution-finder の CSV / tetris-finger のテト譜）を元座標のミノ配置の集合に戻して比較し、各手順が合法（重なりなし・接地・
 パターンからホールド込みで組める順）であることも確認します。
 
 ```bash
 # 2 つの出力を解の集合として比較
-python3 scripts/compare.py FIELD.txt sfinder_unique.csv tetris-finger_unique.csv --sequence LJITZSTSJZ
+python3 scripts/compare.py FIELD.txt sfinder_unique.csv tetris-finger_unique.txt --sequence LJITZSTSJZ
 # ランダムな盤面・パターン・ホールド有無・ドロップ種別・キックで差分テスト
 python3 scripts/fuzz.py path/to/sfinder.jar 150 42
 # percent の差分テスト

@@ -2,6 +2,7 @@
 
 pub mod common;
 pub mod cover;
+pub mod lut;
 pub mod path;
 pub mod percent;
 pub mod ren;
@@ -25,6 +26,7 @@ COMMANDS:
     ren       Placements that keep the combo (REN) going the longest
     setup     Every way to fill the given cells (fill / margin / free)
     spin      Piece sets that complete a T-spin (with roof search)
+    lut       Build / inspect the 4-line perfect-clear table (speeds up path / percent)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
     help      Show this help (use `<command> --help` for options)
 "
@@ -40,6 +42,7 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
         Some("setup") => setup::run(&args[1..]),
         Some("spin") => spin::run(&args[1..]),
         Some("util") => util::run(&args[1..]),
+        Some("lut") => lut::run(&args[1..]),
         Some("-v" | "--version" | "version") => {
             println!("tetris-finger {VERSION}");
             Ok(())

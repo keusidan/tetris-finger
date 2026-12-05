@@ -1,13 +1,30 @@
 #!/usr/bin/env python3
-"""Compare two path CSV outputs (solution-finder vs tetris-finger) as sets of solutions.
+"""Compare two path outputs (solution-finder CSV vs tetris-finger fumen) as sets of solutions.
+
+tetris-finger writes one fumen (v115@...) per line; such files are converted to
+operations with `tetris-finger util fumen -M ops` first.
 
 Each CSV line is a build order "P,R,x,y;..." whose coordinates are relative to the field
 at the time of placement. Lines are replayed to recover the blocks in original coordinates,
 so two outputs that list the same perfect clears in different orders compare equal.
 
-usage: compare.py FIELD_FILE A.csv B.csv [--sequence LJITZ... --hold]
+usage: compare.py FIELD_FILE A.(csv|txt) B.(csv|txt) [--sequence LJITZ... --hold]
 """
+import os
+import subprocess
 import sys
+
+TF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "tetris-finger")
+
+
+def solution_lines(path):
+    """Operation lines `P,R,x,y;...` from a CSV file or a file of fumens."""
+    text = open(path).read()
+    if "115@" not in text:
+        return text.splitlines()
+    out = subprocess.run([TF, "util", "fumen", "-M", "ops", "-fp", path, "-lp", os.devnull],
+                         capture_output=True, text=True, check=True)
+    return out.stdout.splitlines()
 
 BASE = {
     "T": [(0, 0), (-1, 0), (1, 0), (0, 1)],
@@ -83,7 +100,7 @@ def replay(line, height, filled0):
 
 def load(path, height, filled, seq):
     out = set()
-    for line in open(path):
+    for line in solution_lines(path):
         line = line.strip()
         if not line:
             continue

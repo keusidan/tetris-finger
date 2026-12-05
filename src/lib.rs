@@ -9,6 +9,7 @@
 //! * [`pack`] — perfect-clear piece set enumeration
 //! * [`buildup`] — build order search with hold
 //! * [`path`] — the `path` command
+//! * [`lut`] — precomputed 4-line perfect-clear table
 //! * [`spin`] — the `spin` command (T-spin setups with scaffolds and roofs)
 
 // Grid code indexes rows and columns by coordinate on purpose.
@@ -20,6 +21,7 @@ pub mod cover;
 pub mod field;
 pub mod fumen;
 pub mod kicks;
+pub mod lut;
 pub mod pack;
 pub mod path;
 pub mod percent;

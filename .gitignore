@@ -3,3 +3,4 @@ output/
 # local tool settings
 .claude/
 .mcp.json
+scripts/node_modules/

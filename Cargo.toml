@@ -8,6 +8,7 @@ readme = "README.md"
 default-run = "tetris-finger"
 
 [dependencies]
+flate2 = "1"
 rayon = "1.10"
 regex = "1"
 rustc-hash = "2"

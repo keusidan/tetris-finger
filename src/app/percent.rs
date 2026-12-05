@@ -19,6 +19,7 @@ pub const SPEC: Spec = &[
     ("th", "threads", Kind::Value),
     ("fp", "field-path", Kind::Value),
     ("lp", "log-path", Kind::Value),
+    ("lu", "lut", Kind::Value),
 ];
 
 fn seq_name(pieces: &[Piece]) -> String {
@@ -80,7 +81,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out("");
 
     let pool = thread_pool(&opts)?;
-    let request = PercentRequest { field: &field, patterns, use_hold: hold, movement: &movement };
+    let lut = load_lut(&opts, &field, &mut log)?;
+    let request = PercentRequest { field: &field, patterns, use_hold: hold, movement: &movement, lut: lut.as_ref() };
     let result = match pool.install(|| percent::run(&request)) {
         Ok(r) => r,
         Err(e) => {

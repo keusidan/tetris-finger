@@ -350,7 +350,7 @@ fn fumen_util(args: &[String]) -> Result<(), String> {
                 .collect()
         }
     };
-    let mode = opts.get("mode").ok_or("Specify --mode (reduce, remove-comment, filter)")?.to_ascii_lowercase();
+    let mode = opts.get("mode").ok_or("Specify --mode (reduce, remove-comment, filter, text, ops)")?.to_ascii_lowercase();
     for input in inputs {
         let pages = fumen::decode(&input)?;
         let out = match mode.as_str() {
@@ -359,6 +359,13 @@ fn fumen_util(args: &[String]) -> Result<(), String> {
                 let f = pages[0].field_with_piece();
                 let h = f.used_height().max(1);
                 println!("{}", f.to_text(h).trim_end().replace('\n', "/"));
+                continue;
+            }
+            "ops" => {
+                // Piece operations in solution-finder notation (`T,0,4,1;...`), coordinates
+                // relative to the field when each piece is placed.
+                let ops: Vec<String> = pages.iter().filter_map(|p| p.op).map(|op| op.placement().to_string()).collect();
+                println!("{}", ops.join(";"));
                 continue;
             }
             "remove-comment" => {

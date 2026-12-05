@@ -288,3 +288,47 @@ pub fn pattern_summary(log: &mut Log, patterns: &[Pattern]) {
         log.out(format!("  ... and more, total {} lines", patterns.len()));
     }
 }
+
+/// File names looked for (current directory, then next to the executable) when `--lut` is not given.
+pub const LUT_NAMES: [&str; 2] = ["4linepc.lut", "4linepc.lut.gz"];
+
+/// The perfect-clear LUT for an empty field: `--lut <file>`, `--lut none`, or found automatically.
+pub fn load_lut(opts: &Opts, field: &tetris_finger::field::FieldDef, log: &mut Log) -> Result<Option<tetris_finger::lut::Lut>, String> {
+    use tetris_finger::lut::Lut;
+    if field.grid != 0 {
+        return Ok(None);
+    }
+    match opts.get("lut") {
+        Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("no") => Ok(None),
+        Some(path) => {
+            let lut = Lut::read(path)?;
+            log.out(format!("LUT: {path} ({} sets)", lut.len()));
+            Ok(Some(lut))
+        }
+        None => {
+            if field.height != 4 {
+                return Ok(None);
+            }
+            let mut dirs = vec![PathBuf::from(".")];
+            if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+                dirs.push(dir);
+            }
+            for dir in dirs {
+                for name in LUT_NAMES {
+                    let path = dir.join(name);
+                    if path.is_file() {
+                        let path = path.to_string_lossy().into_owned();
+                        match Lut::read(&path) {
+                            Ok(lut) => {
+                                log.out(format!("LUT: {path} ({} sets)", lut.len()));
+                                return Ok(Some(lut));
+                            }
+                            Err(e) => log.out(format!("LUT ignored: {e}")),
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+    }
+}
