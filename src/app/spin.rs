@@ -1,0 +1,240 @@
+//! `spin`: piece sets that complete a T-spin on the field.
+
+use super::common::*;
+use tetris_finger::colorfield::{ColorField, EMPTY, piece_color};
+use tetris_finger::field::{Grid, WIDTH};
+use tetris_finger::fumen::{self, Page};
+use tetris_finger::pattern::Sequences;
+use tetris_finger::piece::{Piece, Placement};
+use tetris_finger::reach::{DropType, Movement, TSpin};
+use tetris_finger::spin::{self, Mark, SpinRequest, SpinSolution};
+
+pub const SPEC: Spec = &[
+    ("h", "help", Kind::Flag),
+    ("t", "tetfu", Kind::Value),
+    ("P", "page", Kind::Value),
+    ("p", "patterns", Kind::Value),
+    ("pp", "patterns-path", Kind::Value),
+    ("fb", "fill-bottom", Kind::Value),
+    ("ft", "fill-top", Kind::Value),
+    ("m", "margin-height", Kind::Value),
+    ("c", "line", Kind::Value),
+    ("r", "roof", Kind::Value),
+    ("mr", "max-roof", Kind::Value),
+    ("f", "filter", Kind::Value),
+    ("s", "split", Kind::Value),
+    ("fo", "format", Kind::Value),
+    ("K", "kicks", Kind::Value),
+    ("fp", "field-path", Kind::Value),
+    ("lp", "log-path", Kind::Value),
+    ("o", "output-base", Kind::Value),
+    ("th", "threads", Kind::Value),
+];
+
+fn label(p: &Placement) -> String {
+    format!("{}-{}", p.piece.name(), p.rotation.long_name())
+}
+
+fn kind_name(s: &SpinSolution) -> &'static str {
+    match s.lines {
+        1 => "Single",
+        2 => "Double",
+        3 => "Triple",
+        _ => "Zero",
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut opts = Opts::parse(SPEC, args)?;
+    if opts.has("help") {
+        print!("{}", help_text("spin", "piece sets that complete a T-spin", SPEC));
+        return Ok(());
+    }
+    let mut log = Log::new(&opts);
+    let loaded = load_field(&mut opts, SPEC, false)?;
+    let field = loaded.field;
+    let used = field.used_height();
+
+    let fill_bottom = opts.int("fill-bottom")?.unwrap_or(0).max(0) as usize;
+    let fill_top = match opts.int("fill-top")?.unwrap_or(-1) {
+        n if n < 0 => used,
+        n => n as usize,
+    };
+    let margin = match opts.int("margin-height")?.unwrap_or(-1) {
+        n if n < 0 => fill_top + 2,
+        n => n as usize,
+    };
+    if fill_top <= fill_bottom {
+        return Err(format!("fill-top ({fill_top}) should be greater than fill-bottom ({fill_bottom})"));
+    }
+    if margin < fill_top {
+        return Err(format!("margin-height ({margin}) should be fill-top ({fill_top}) or more"));
+    }
+    let required_lines = opts.int("line")?.unwrap_or(2);
+    if !(1..=3).contains(&required_lines) {
+        return Err(format!("line should be 1 <= line <= 3: line={required_lines}"));
+    }
+    let search_roof = opts.yes_no("roof", true)?;
+    let max_roof = match opts.int("max-roof")?.unwrap_or(-1) {
+        n if n < 0 => None,
+        n => Some(n as usize),
+    };
+    let filter = opts.get("filter").unwrap_or("strict").to_ascii_lowercase();
+    let keep = |m: Mark| match filter.as_str() {
+        "strict" => m == Mark::Spin,
+        "ignore-t" => m != Mark::Unbuildable,
+        _ => true,
+    };
+    if !matches!(filter.as_str(), "strict" | "ignore-t" | "none") {
+        return Err(format!("Unsupported filter: {filter} (strict, ignore-t, none)"));
+    }
+    let format = opts.get("format").unwrap_or("html").to_ascii_lowercase();
+    let split = opts.yes_no("split", false)?;
+
+    let patterns = load_patterns(&opts)?;
+    let longest = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+    let counters = Sequences::new(patterns.clone(), longest).maximal_counters();
+    let [counter] = counters.as_slice() else {
+        return Err("Should specify only one combination".to_owned());
+    };
+    if counter.total() <= 1 {
+        return Err("Specified piece size should be greater than 1".to_owned());
+    }
+    let kicks = tetris_finger::kicks::RotationSystem::load(opts.get("kicks").unwrap_or("srs"))?;
+    let movement = Movement::new(kicks, DropType::Softdrop)?;
+
+    let grid: Grid = field.grid_where(margin, |c| c != EMPTY);
+
+    log.out("# Setup Field");
+    log.out(field.to_text(used.max(1)).trim_end());
+    log.out("");
+    log.out("# Initialize / User-defined");
+    log.out(format!("Fill: [{fill_bottom},{fill_top})"));
+    log.out(format!("Margin height: {margin}"));
+    log.out(format!("Required clear line: {required_lines}"));
+    log.out(format!("Search roof: {}", if search_roof { "yes" } else { "no" }));
+    log.out(format!("Max roof num: {}", max_roof.map_or("no limit".to_owned(), |n| n.to_string())));
+    log.out("Searching sequence:");
+    log.out(format!("  {}", Piece::ALL.iter().flat_map(|&p| std::iter::repeat_n(p.name(), counter.get(p) as usize)).collect::<String>()));
+    log.out("");
+
+    let pool = thread_pool(&opts)?;
+    let request = SpinRequest {
+        field: grid,
+        height: margin,
+        fill_bottom,
+        fill_top,
+        required_lines: required_lines as u32,
+        pieces: *counter,
+        search_roof,
+        max_roof,
+        movement: &movement,
+    };
+    let start = std::time::Instant::now();
+    let all = pool.install(|| spin::run(&request))?;
+    log.out("# Search");
+    log.out(format!("  -> time = {} ms", start.elapsed().as_millis()));
+    log.out("");
+    let solutions: Vec<&SpinSolution> = all.iter().filter(|s| keep(s.mark)).collect();
+
+    let link = |s: &SpinSolution| -> String {
+        let ops = s.operations();
+        let mut base = field.clone();
+        base.rows.resize(margin.max(base.height()), [EMPTY; WIDTH]);
+        let to_op = |p: &Placement| fumen::PageOp { piece: p.piece, rotation: p.rotation, x: p.x, y: p.y };
+        let data = if split {
+            let pages: Vec<Page> = ops
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut f = base.clone();
+                    for q in &ops[..i] {
+                        f.put(q, piece_color(q.piece));
+                    }
+                    let mut page = Page::new(f);
+                    page.op = Some(to_op(p));
+                    page.lock = false;
+                    page
+                })
+                .collect();
+            fumen::encode(&pages)
+        } else {
+            let mut f: ColorField = base.clone();
+            for q in &ops[..ops.len() - 1] {
+                f.put(q, piece_color(q.piece));
+            }
+            let mut page = Page::new(f);
+            page.op = Some(to_op(&s.t));
+            page.lock = false;
+            fumen::encode(&[page])
+        };
+        fumen::url(&data)
+    };
+    let mini = |s: &SpinSolution| s.kind == TSpin::Mini;
+    let name = |s: &SpinSolution| if mini(s) { "Mini".to_owned() } else { s.name.name().to_owned() };
+    let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(&s.fill).chain(&s.roof).map(label).collect::<Vec<_>>().join(" ");
+
+    let base_name = opts.get("output-base").unwrap_or("output/spin.html").to_owned();
+    if format == "csv" {
+        let mut text = String::from("fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n");
+        for s in &solutions {
+            let used: String = std::iter::once(&s.t).chain(&s.fill).chain(&s.roof).map(|p| p.piece.name()).collect();
+            text.push_str(&format!(
+                "{},{},{used},{},{},{},{},{},{},{},{},{},{}\n",
+                link(s),
+                s.mark.symbol(),
+                s.piece_count(),
+                s.lines,
+                if mini(s) { "O" } else { "X" },
+                name(s),
+                s.cleared.count_ones(),
+                s.holes,
+                s.roof.len(),
+                s.t.rotation.long_name(),
+                s.t.x,
+                s.t.y
+            ));
+        }
+        let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
+        write_output(&out, &text)?;
+    } else {
+        let mut html = String::from(
+            "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger spin</title></head><body>\n",
+        );
+        html.push_str(&format!("<h1>Spin Result</h1><p>{} solutions</p>\n", solutions.len()));
+        // Group by spin kind, most lines first.
+        let mut groups: Vec<(String, Vec<&SpinSolution>)> = Vec::new();
+        for s in &solutions {
+            let key = format!("{} [{}]", kind_name(s), name(s));
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => v.push(s),
+                None => groups.push((key, vec![s])),
+            }
+        }
+        for (key, group) in &groups {
+            html.push_str(&format!("<section><h2>{key} ({})</h2><ul>\n", group.len()));
+            for s in group {
+                html.push_str(&format!(
+                    "<li>[{}] <a href=\"{}\" target=\"_blank\">{}</a> [clear={}, hole={}, piece={}]</li>\n",
+                    s.mark.symbol(),
+                    link(s),
+                    pieces_label(s),
+                    s.cleared.count_ones(),
+                    s.holes,
+                    s.piece_count()
+                ));
+            }
+            html.push_str("</ul></section>\n");
+        }
+        html.push_str("</body></html>\n");
+        write_output(&with_extension(&base_name, "html"), &html)?;
+    }
+
+    log.out("# Output");
+    log.out(format!("Found solutions = {}", solutions.len()));
+    log.out("");
+    log.out("# Finalize");
+    log.out("done");
+    log.save();
+    Ok(())
+}

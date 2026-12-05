@@ -1,3 +1,5 @@
+#![allow(clippy::needless_range_loop, clippy::type_complexity)]
+
 use std::process::ExitCode;
 
 mod app;

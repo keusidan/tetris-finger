@@ -9,6 +9,10 @@
 //! * [`pack`] — perfect-clear piece set enumeration
 //! * [`buildup`] — build order search with hold
 //! * [`path`] — the `path` command
+//! * [`spin`] — the `spin` command (T-spin setups with scaffolds and roofs)
+
+// Grid code indexes rows and columns by coordinate on purpose.
+#![allow(clippy::needless_range_loop, clippy::type_complexity)]
 
 pub mod buildup;
 pub mod colorfield;
@@ -23,4 +27,5 @@ pub mod pattern;
 pub mod piece;
 pub mod reach;
 pub mod setup;
+pub mod spin;
 pub mod ren;

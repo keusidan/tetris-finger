@@ -1,0 +1,702 @@
+//! The `spin` command: piece sets that complete a T-spin on the given field.
+//!
+//! For every T position, and every choice of rows the T-spin should clear, the
+//! empty cells of those rows (plus enough T corners for a T-spin) are covered
+//! exactly by the other pieces, choosing the piece for the lowest uncovered cell
+//! first, so each piece set is found once and every piece is needed.
+//!
+//! A set is then classified:
+//! * [`Mark::Spin`] — the other pieces can be stacked in some order and the T can
+//!   reach its slot with a T-spin;
+//! * [`Mark::NoT`] — the other pieces can be stacked but the T cannot spin in;
+//!   a roof (extra pieces above the slot) is then searched for;
+//! * [`Mark::Unbuildable`] — something cannot be placed.
+//!
+//! Other rows of the fill range may be completed (and cleared) before the T.
+//! Pieces that float get scaffolds: the fewest extra pieces under them.
+
+use crate::buildup::{BuildContext, Builder};
+use crate::field::{Columns, FieldDef, Grid, MAX_HEIGHT, ROW, WIDTH, area_mask, bit, full_rows};
+use crate::pack::PackPiece;
+use crate::pattern::PieceCounter;
+use crate::piece::{Piece, Placement, Rotation, shape};
+use crate::reach::{Movement, TSpin, TSpinName};
+use rayon::prelude::*;
+use rustc_hash::FxHashSet;
+
+pub struct SpinRequest<'a> {
+    /// Fixed blocks.
+    pub field: Grid,
+    /// Pieces may be placed below this row (the margin height).
+    pub height: usize,
+    /// Rows `[fill_bottom, fill_top)` may be cleared.
+    pub fill_bottom: usize,
+    pub fill_top: usize,
+    /// Minimum lines the T-spin clears.
+    pub required_lines: u32,
+    /// Available pieces, including the T.
+    pub pieces: PieceCounter,
+    pub search_roof: bool,
+    /// Most roof pieces (`None` = as many as remain).
+    pub max_roof: Option<usize>,
+    pub movement: &'a Movement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Mark {
+    /// `O`: buildable and the T spins in.
+    Spin,
+    /// `X`: the other pieces are buildable, the T is on the ground but cannot spin in.
+    NoT,
+    /// `-`: a piece cannot be placed.
+    Unbuildable,
+}
+
+impl Mark {
+    pub fn symbol(self) -> char {
+        match self {
+            Mark::Spin => 'O',
+            Mark::NoT => 'X',
+            Mark::Unbuildable => '-',
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpinSolution {
+    pub mark: Mark,
+    pub t: Placement,
+    /// Pieces that fill the cleared rows and the T corners, then scaffolds that hold them up.
+    pub fill: Vec<Placement>,
+    /// Extra pieces that let the T spin in.
+    pub roof: Vec<Placement>,
+    /// Fill and roof pieces in a valid build order (empty when unbuildable).
+    pub order: Vec<Placement>,
+    pub kind: TSpin,
+    pub name: TSpinName,
+    /// Lines cleared by the T-spin.
+    pub lines: u32,
+    /// Holes left after the T-spin.
+    pub holes: u32,
+    /// Rows cleared in total (bit `y`, original coordinates).
+    pub cleared: u16,
+}
+
+impl SpinSolution {
+    pub fn piece_count(&self) -> usize {
+        1 + self.fill.len() + self.roof.len()
+    }
+
+    /// All pieces in placement order (T last).
+    pub fn operations(&self) -> Vec<Placement> {
+        let mut ops = if self.order.is_empty() {
+            self.fill.iter().chain(&self.roof).copied().collect()
+        } else {
+            self.order.clone()
+        };
+        ops.push(self.t);
+        ops
+    }
+}
+
+fn mask_of(p: &Placement) -> Grid {
+    p.cells().iter().fold(0, |m, &(x, y)| m | bit(x as usize, y as usize))
+}
+
+fn rows_of(mask: Grid, height: usize) -> u16 {
+    (0..height).filter(|&y| (mask >> (y * WIDTH)) & ROW != 0).fold(0, |r, y| r | 1 << y)
+}
+
+fn row_mask(rows: u16, height: usize) -> Grid {
+    (0..height).filter(|&y| rows & (1 << y) != 0).fold(0, |m, y| m | (ROW << (y * WIDTH)))
+}
+
+fn remove(counter: PieceCounter, piece: Piece) -> PieceCounter {
+    PieceCounter(counter.0 - (1u64 << (piece.index() * 8)))
+}
+
+/// Every in-area placement of every piece (canonical rotations) that avoids `blocked`.
+fn all_placements(height: usize, blocked: Grid, piece_filter: impl Fn(Piece) -> bool) -> Vec<Placement> {
+    let mut out = Vec::new();
+    for piece in Piece::ALL {
+        if !piece_filter(piece) {
+            continue;
+        }
+        let rotations: &[Rotation] = if piece == Piece::T { &Rotation::ALL } else { piece.canonical_rotations() };
+        for &rotation in rotations {
+            let s = shape(piece, rotation);
+            for y in -(s.min_y as i32)..(height as i32 - s.max_y as i32) {
+                for x in -(s.min_x as i32)..(WIDTH as i32 - s.max_x as i32) {
+                    let p = Placement { piece, rotation, x: x as i8, y: y as i8 };
+                    if mask_of(&p) & blocked == 0 {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pack_piece(p: &Placement, height: usize) -> PackPiece {
+    let mask = mask_of(p);
+    PackPiece { piece: p.piece, rotation: p.rotation, x: p.x, axis_row: p.y as u8, mask, using: rows_of(mask, height), need: 0 }
+}
+
+struct Search<'a> {
+    req: &'a SpinRequest<'a>,
+    /// Non-T-capable placements avoiding the field.
+    pieces: Vec<Placement>,
+    masks: Vec<Grid>,
+    by_cell: Vec<Vec<u32>>,
+    field_def: FieldDef,
+    any_order: crate::pattern::Sequences,
+}
+
+struct Cover<'s> {
+    s: &'s Search<'s>,
+    blocked: Grid,
+    required: Grid,
+    avail: PieceCounter,
+}
+
+impl Cover<'_> {
+    fn run(&self, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, emit: &mut impl FnMut(&[u32])) {
+        let uncovered = self.required & !used;
+        if uncovered == 0 {
+            emit(chosen);
+            return;
+        }
+        let left = self.avail.total() - counter.total();
+        if uncovered.count_ones() > 4 * left {
+            return;
+        }
+        for &i in &self.s.by_cell[uncovered.trailing_zeros() as usize] {
+            let m = self.s.masks[i as usize];
+            if m & (used | self.blocked) != 0 {
+                continue;
+            }
+            let next = counter.add(self.s.pieces[i as usize].piece);
+            if !self.avail.contains(next) {
+                continue;
+            }
+            chosen.push(i);
+            self.run(used | m, next, chosen, emit);
+            chosen.pop();
+        }
+    }
+}
+
+pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
+    if req.height > MAX_HEIGHT {
+        return Err(format!("spin supports a margin height up to {MAX_HEIGHT}"));
+    }
+    if req.pieces.get(Piece::T) == 0 {
+        return Err("Patterns should contain a T".to_owned());
+    }
+    if full_rows(req.field, req.height) != 0 {
+        return Err("Field should not contain filled rows".to_owned());
+    }
+    let area = area_mask(req.height);
+    let field = req.field & area;
+    let fill_rows: u16 = (req.fill_bottom..req.fill_top.min(req.height)).fold(0, |r, y| r | 1 << y);
+
+    let pieces = all_placements(req.height, field, |p| p != Piece::T || req.pieces.get(Piece::T) >= 2);
+    let masks: Vec<Grid> = pieces.iter().map(mask_of).collect();
+    let mut by_cell = vec![Vec::new(); req.height * WIDTH];
+    for (i, &m) in masks.iter().enumerate() {
+        let mut b = m;
+        while b != 0 {
+            by_cell[b.trailing_zeros() as usize].push(i as u32);
+            b &= b - 1;
+        }
+    }
+    let total = req.pieces.total() as usize;
+    let any = crate::pattern::Pattern {
+        source: String::new(),
+        elements: vec![crate::pattern::Element { set: crate::pattern::ALL_PIECES, count: 1 }; total.max(1)],
+    };
+    let search = Search {
+        req,
+        pieces,
+        masks,
+        by_cell,
+        field_def: FieldDef { height: req.height, grid: field },
+        any_order: crate::pattern::Sequences::new(vec![any], total.max(1)),
+    };
+
+    let ts: Vec<Placement> = all_placements(req.height, field, |p| p == Piece::T)
+        .into_iter()
+        .filter(|t| {
+            let rows = rows_of(mask_of(t), req.height);
+            rows.count_ones() >= req.required_lines && rows & fill_rows != 0
+        })
+        .collect();
+    let avail = remove(req.pieces, Piece::T);
+
+    let mut solutions: Vec<SpinSolution> = ts
+        .par_iter()
+        .map_init(Builder::new, |builder, t| search_t(&search, builder, t, fill_rows, avail))
+        .flatten()
+        .collect();
+    solutions.sort_by(|a, b| {
+        (a.mark, std::cmp::Reverse(a.lines), a.piece_count(), a.t, &a.fill, &a.roof)
+            .cmp(&(b.mark, std::cmp::Reverse(b.lines), b.piece_count(), b.t, &b.fill, &b.roof))
+    });
+    Ok(solutions)
+}
+
+fn search_t(s: &Search, builder: &mut Builder, t: &Placement, fill_rows: u16, avail: PieceCounter) -> Vec<SpinSolution> {
+    let req = s.req;
+    let t_rows = rows_of(mask_of(t), req.height);
+    // Rows above the fill range can only be completed by pieces that also reach into it
+    // (at most 3 rows higher).
+    let reach_top = (req.fill_top + 3).min(req.height);
+    let other_rows = (req.fill_bottom..reach_top).fold(0u16, |r, y| r | 1 << y) & !t_rows;
+    let mut out = Vec::new();
+    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
+
+    // Rows the T clears: a subset of its rows touching the fill range.
+    let mut sub = t_rows;
+    while sub != 0 {
+        let rows = sub;
+        sub = (sub - 1) & t_rows;
+        if rows.count_ones() < req.required_lines || rows & fill_rows == 0 {
+            continue;
+        }
+        // Rows completed by the other pieces before the T.
+        let mut esub = other_rows;
+        loop {
+            let extra = esub;
+            search_rows(s, builder, t, rows, extra, fill_rows, avail, &mut seen, &mut out);
+            if esub == 0 {
+                break;
+            }
+            esub = (esub - 1) & other_rows;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_rows(
+    s: &Search,
+    builder: &mut Builder,
+    t: &Placement,
+    rows: u16,
+    extra: u16,
+    fill_rows: u16,
+    avail: PieceCounter,
+    seen: &mut FxHashSet<Vec<u32>>,
+    out: &mut Vec<SpinSolution>,
+) {
+    let height = s.req.height;
+    let field = s.field_def.grid;
+    let t_mask = mask_of(t);
+    let full = rows | extra;
+    let row_cells = row_mask(full, height);
+    let base_required = row_cells & !field & !t_mask;
+    if base_required.count_ones() > 4 * avail.total() {
+        return;
+    }
+
+    // Corners as seen once the extra rows are gone: filled already (wall, floor, block,
+    // or a row that will be full) or fillable.
+    let mut filled = 0;
+    let mut open: Vec<Grid> = Vec::new();
+    for (dx, dy) in [(-1i32, 1i32), (1, 1), (1, -1), (-1, -1)] {
+        let cx = t.x as i32 + dx;
+        let mut cy = t.y as i32 + dy;
+        while (0..height as i32).contains(&cy) && extra & (1 << cy) != 0 {
+            cy += dy;
+        }
+        if !(0..WIDTH as i32).contains(&cx) || cy < 0 {
+            filled += 1;
+        } else if cy < height as i32 {
+            let b = bit(cx as usize, cy as usize);
+            if (field | row_cells) & b != 0 {
+                filled += 1;
+            } else {
+                open.push(b);
+            }
+        }
+    }
+    let need = 3usize.saturating_sub(filled);
+    if need > open.len() {
+        return;
+    }
+    for choice in 0u32..(1 << open.len()) {
+        if choice.count_ones() as usize != need {
+            continue;
+        }
+        let corners = (0..open.len()).filter(|&i| choice & (1 << i) != 0).fold(0, |m, i| m | open[i]);
+        let cover = Cover { s, blocked: field | t_mask, required: base_required | corners, avail };
+        let mut sets: Vec<Vec<u32>> = Vec::new();
+        cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen| {
+            let mut key = chosen.to_vec();
+            key.sort_unstable();
+            sets.push(key);
+        });
+        for set in sets {
+            if seen.insert(set.clone()) && incidental(s, t, rows | extra, fill_rows, &set) {
+                classify(s, builder, t, rows, extra, &set, avail, out);
+            }
+        }
+    }
+}
+
+/// Rows cleared outside the fill range must be completed only by pieces that also
+/// reach a cleared row inside it.
+fn incidental(s: &Search, t: &Placement, cleared: u16, fill_rows: u16, set: &[u32]) -> bool {
+    let outside = cleared & !fill_rows;
+    if outside == 0 {
+        return true;
+    }
+    let inside = row_mask(cleared & fill_rows, s.req.height);
+    let out_cells = row_mask(outside, s.req.height);
+    std::iter::once(mask_of(t)).chain(set.iter().map(|&i| s.masks[i as usize])).all(|m| m & out_cells == 0 || m & inside != 0)
+}
+
+/// Check one fill set: add scaffolds if pieces float, then roofs if the T cannot spin in.
+#[allow(clippy::too_many_arguments)]
+fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, out: &mut Vec<SpinSolution>) {
+    let mut found = Vec::new();
+    classify_inner(s, builder, t, rows, extra, set, avail, &mut found);
+    out.extend(found.into_iter().filter(|sol| all_necessary(s, sol, rows)));
+}
+
+/// Every piece that does not take part in the T's line clear must be needed: for the
+/// T-spin corners, to hold up another piece, or for the T to rotate in.
+fn all_necessary(s: &Search, sol: &SpinSolution, rows: u16) -> bool {
+    let height = s.req.height;
+    let field = s.field_def.grid;
+    let ops: Vec<Placement> = sol.fill.iter().chain(&sol.roof).copied().collect();
+    (0..ops.len()).all(|i| {
+        let op = &ops[i];
+        if rows_of(mask_of(op), height) & rows != 0 {
+            return true;
+        }
+        let others: Vec<Placement> = ops.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| *p).collect();
+        let grid = others.iter().fold(field, |g, p| g | mask_of(p));
+        let cleared = full_rows(grid, height);
+        let cols = Columns::from_grid(grid, height, cleared);
+        let t_now = visible(&sol.t, height, cleared);
+        let corners = [(-1, 1), (1, 1), (1, -1), (-1, -1)]
+            .iter()
+            .filter(|&&(dx, dy)| cols.is_filled(t_now.x as i32 + dx, t_now.y as i32 + dy))
+            .count();
+        corners < 3 || first_unsupported(field, &others, &sol.t).is_some() || t_spin(s.req.movement, &cols, &t_now, height).0 == TSpin::None
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, out: &mut Vec<SpinSolution>) {
+    let req = s.req;
+    let height = req.height;
+    let field = s.field_def.grid;
+    let t_mask = mask_of(t);
+    let filled = set.iter().fold(field, |g, &i| g | s.masks[i as usize]);
+    // The other pieces complete exactly `extra`; the T completes `rows`.
+    if full_rows(filled, height) != extra || full_rows(filled | t_mask, height) != rows | extra {
+        return;
+    }
+    let fill: Vec<Placement> = set.iter().map(|&i| s.pieces[i as usize]).collect();
+    let mut remaining = avail;
+    for p in &fill {
+        remaining = remove(remaining, p.piece);
+    }
+    let lines = rows.count_ones();
+    let make = |mark, scaffold: &[Placement], roof: Vec<Placement>, order: Vec<Placement>, kind, name| {
+        let all = scaffold.iter().chain(&roof).fold(filled, |g, p| g | mask_of(p)) | t_mask;
+        let mut pieces = fill.clone();
+        pieces.extend_from_slice(scaffold);
+        SpinSolution { mark, t: *t, fill: pieces, roof, order, kind, name, lines, holes: holes_after(all, rows | extra, height), cleared: rows | extra }
+    };
+    let unbuildable = || make(Mark::Unbuildable, &[], Vec::new(), Vec::new(), TSpin::None, TSpinName::Regular);
+
+    // Scaffolds: extra pieces under floating pieces (fewest first).
+    let variants: Vec<(Vec<Placement>, Vec<Placement>)> = if all_supported(field, &fill, t) {
+        match build_order(s, builder, &fill) {
+            Some(order) => vec![(Vec::new(), order)],
+            None => {
+                out.push(unbuildable());
+                return;
+            }
+        }
+    } else {
+        let found = search_scaffold(s, builder, t, extra, &fill, remaining);
+        if found.is_empty() {
+            out.push(unbuildable());
+            return;
+        }
+        found
+    };
+
+    for (scaffold, order) in variants {
+        let mut left = remaining;
+        for p in &scaffold {
+            left = remove(left, p.piece);
+        }
+        let base = scaffold.iter().fold(filled, |g, p| g | mask_of(p));
+        let cols = Columns::from_grid(base, height, extra);
+        let t_now = visible(t, height, extra);
+        let (kind, name) = t_spin(req.movement, &cols, &t_now, height);
+        if kind != TSpin::None {
+            out.push(make(Mark::Spin, &scaffold, Vec::new(), order, kind, name));
+            continue;
+        }
+        if !Movement::on_ground(&cols, &t_now) {
+            out.push(unbuildable());
+            continue;
+        }
+        let max_roof = req.max_roof.unwrap_or(usize::MAX).min(left.total() as usize);
+        if req.search_roof && max_roof > 0 {
+            let mut done: Vec<Placement> = fill.clone();
+            done.extend_from_slice(&scaffold);
+            let roofs = search_roof(s, builder, t, base, extra, &done, left, max_roof);
+            if !roofs.is_empty() {
+                for (roof, order, kind, name) in roofs {
+                    out.push(make(Mark::Spin, &scaffold, roof, order, kind, name));
+                }
+                continue;
+            }
+        }
+        out.push(make(Mark::NoT, &scaffold, Vec::new(), order, TSpin::None, TSpinName::Regular));
+    }
+}
+
+/// `p` as seen after `cleared` rows are gone.
+fn visible(p: &Placement, height: usize, cleared: u16) -> Placement {
+    crate::buildup::current_placement(&pack_piece(p, height), cleared)
+}
+
+/// Does every piece (and the T) rest on something: the floor, a block or another piece?
+/// (A necessary condition for stacking; full rows count as support.)
+fn all_supported(field: Grid, pieces: &[Placement], t: &Placement) -> bool {
+    first_unsupported(field, pieces, t).is_none()
+}
+
+fn first_unsupported(field: Grid, pieces: &[Placement], t: &Placement) -> Option<Placement> {
+    // The T comes last, so only the T may rest on anything; the others cannot rest on the T.
+    let others = pieces.iter().fold(field, |g, p| g | mask_of(p));
+    pieces.iter().chain(std::iter::once(t)).copied().find(|p| {
+        let own = mask_of(p);
+        !p.cells().iter().any(|&(x, y)| y == 0 || (others & !own) & bit(x as usize, y as usize - 1) != 0)
+    })
+}
+
+fn t_spin(movement: &Movement, cols: &Columns, t: &Placement, height: usize) -> (TSpin, TSpinName) {
+    let mut map = None;
+    if !movement.reachable(cols, t, height, &mut map) {
+        return (TSpin::None, TSpinName::Regular);
+    }
+    movement.tspin_named(cols, t, height, &mut map)
+}
+
+fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placement]) -> Option<Vec<Placement>> {
+    if pieces.is_empty() {
+        return Some(Vec::new());
+    }
+    let packs: Vec<PackPiece> = pieces.iter().map(|p| pack_piece(p, s.req.height)).collect();
+    let refs: Vec<&PackPiece> = packs.iter().collect();
+    let ctx = BuildContext { field: &s.field_def, movement: s.req.movement, sequences: &s.any_order, use_hold: false, line_clear: true };
+    builder.find_order(&ctx, &refs).map(|o| o.iter().map(|&i| pieces[i as usize]).collect())
+}
+
+/// Fewest extra pieces that hold up floating pieces so that everything can be stacked.
+fn search_scaffold(
+    s: &Search,
+    builder: &mut Builder,
+    t: &Placement,
+    extra: u16,
+    fill: &[Placement],
+    remaining: PieceCounter,
+) -> Vec<(Vec<Placement>, Vec<Placement>)> {
+    for k in 1..=remaining.total() as usize {
+        let mut found = Vec::new();
+        let mut seen: FxHashSet<Vec<Placement>> = FxHashSet::default();
+        let mut pieces = fill.to_vec();
+        scaffold_dfs(s, builder, t, extra, fill.len(), &mut pieces, remaining, k, &mut seen, &mut found);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scaffold_dfs(
+    s: &Search,
+    builder: &mut Builder,
+    t: &Placement,
+    extra: u16,
+    n_fill: usize,
+    pieces: &mut Vec<Placement>,
+    remaining: PieceCounter,
+    k: usize,
+    seen: &mut FxHashSet<Vec<Placement>>,
+    found: &mut Vec<(Vec<Placement>, Vec<Placement>)>,
+) {
+    let height = s.req.height;
+    let field = s.field_def.grid;
+    let Some(floating) = first_unsupported(field, pieces, t) else {
+        let mut key = pieces[n_fill..].to_vec();
+        key.sort();
+        if seen.insert(key.clone())
+            && let Some(order) = build_order(s, builder, pieces)
+        {
+            found.push((key, order));
+        }
+        return;
+    };
+    if pieces.len() - n_fill >= k {
+        return;
+    }
+    let occupied = pieces.iter().fold(field | mask_of(t), |g, p| g | mask_of(p));
+    let non_t = occupied & !mask_of(t);
+    // Cells right under the floating piece.
+    let own = mask_of(&floating);
+    let under = floating.cells().iter().filter(|c| c.1 > 0).fold(0, |g, &(x, y)| g | bit(x as usize, y as usize - 1)) & !own;
+    for (i, &m) in s.masks.iter().enumerate() {
+        if m & under == 0 || m & occupied != 0 {
+            continue;
+        }
+        let p = s.pieces[i];
+        if remaining.get(p.piece) == 0 || full_rows(non_t | m, height) != extra {
+            continue;
+        }
+        pieces.push(p);
+        scaffold_dfs(s, builder, t, extra, n_fill, pieces, remove(remaining, p.piece), k, seen, found);
+        pieces.pop();
+    }
+}
+
+type Roofed = (Vec<Placement>, Vec<Placement>, TSpin, TSpinName);
+
+/// Smallest sets of extra pieces (each resting on the stack) that let the T spin in.
+#[allow(clippy::too_many_arguments)]
+fn search_roof(
+    s: &Search,
+    builder: &mut Builder,
+    t: &Placement,
+    filled: Grid,
+    extra: u16,
+    done: &[Placement],
+    remaining: PieceCounter,
+    max_roof: usize,
+) -> Vec<Roofed> {
+    let height = s.req.height;
+    let t_mask = mask_of(t);
+    let t_bottom = t.cells().iter().map(|c| c.1).min().unwrap_or(0) as i32;
+    // Roof pieces must come close to the T (kicks reach at most 2 cells).
+    let near = |p: &Placement| p.cells().iter().any(|&(x, y)| (x as i32 - t.x as i32).abs() <= 4 && y as i32 >= t_bottom);
+    let candidates: Vec<Placement> =
+        all_placements(height, filled | t_mask, |p| remaining.get(p) > 0).into_iter().filter(near).collect();
+
+    // Every inclusion-minimal roof: a set that works is not extended further (any
+    // extra piece would be unnecessary).
+    let mut found: Vec<Roofed> = Vec::new();
+    let mut seen: FxHashSet<Vec<Placement>> = FxHashSet::default();
+    let mut chosen: Vec<Placement> = Vec::new();
+    let ctx = RoofCtx { s, t, extra, done, candidates: &candidates, k: max_roof };
+    roof_dfs(&ctx, builder, filled, remaining, &mut chosen, &mut seen, &mut found);
+    found
+}
+
+struct RoofCtx<'a> {
+    s: &'a Search<'a>,
+    t: &'a Placement,
+    extra: u16,
+    done: &'a [Placement],
+    candidates: &'a [Placement],
+    k: usize,
+}
+
+fn roof_dfs(
+    c: &RoofCtx,
+    builder: &mut Builder,
+    filled: Grid,
+    remaining: PieceCounter,
+    chosen: &mut Vec<Placement>,
+    seen: &mut FxHashSet<Vec<Placement>>,
+    found: &mut Vec<Roofed>,
+) {
+    let height = c.s.req.height;
+    let t_mask = mask_of(c.t);
+    let cols = Columns::from_grid(filled, height, c.extra);
+    if !chosen.is_empty() {
+        let mut key = chosen.clone();
+        key.sort();
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        let (kind, name) = t_spin(c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);
+        if kind != TSpin::None {
+            let all: Vec<Placement> = c.done.iter().chain(&key).copied().collect();
+            if let Some(order) = build_order(c.s, builder, &all) {
+                found.push((key, order, kind, name));
+            }
+            return;
+        }
+    }
+    if chosen.len() >= c.k {
+        return;
+    }
+    for p in c.candidates {
+        let m = mask_of(p);
+        if m & (filled | t_mask) != 0 || remaining.get(p.piece) == 0 || !Movement::on_ground(&cols, &visible(p, height, c.extra)) {
+            continue;
+        }
+        let next = filled | m;
+        if full_rows(next, height) != c.extra {
+            continue;
+        }
+        chosen.push(*p);
+        roof_dfs(c, builder, next, remove(remaining, p.piece), chosen, seen, found);
+        chosen.pop();
+    }
+}
+
+/// Empty cells under the top block of each column after the T-spin clears `rows`.
+fn holes_after(grid: Grid, rows: u16, height: usize) -> u32 {
+    let mut cols = Columns::from_grid(grid, height, rows);
+    cols.clear_lines();
+    cols.0.iter().map(|&c| if c == 0 { 0 } else { (32 - c.leading_zeros()) - c.count_ones() }).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kicks::RotationSystem;
+    use crate::reach::DropType;
+
+    /// solution-finder's documentation example (`spin -t v115@zgD8FeE8EeF8DeG8CeH8LeAgH -p *p7 -ft 4`)
+    /// reports 201 solutions; the same 201 fields are found here.
+    #[test]
+    fn docs_example_matches_solution_finder() {
+        let rows = ["XXXX______", "XXXXX_____", "XXXXXX____", "XXXXXXX___", "XXXXXXXX__"];
+        let mut field: Grid = 0;
+        for (y, row) in rows.iter().rev().enumerate() {
+            for (x, c) in row.chars().enumerate() {
+                if c == 'X' {
+                    field |= bit(x, y);
+                }
+            }
+        }
+        let movement = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let pieces = Piece::ALL.iter().fold(PieceCounter::EMPTY, |c, &p| c.add(p));
+        let req = SpinRequest {
+            field,
+            height: 6,
+            fill_bottom: 0,
+            fill_top: 4,
+            required_lines: 2,
+            pieces,
+            search_roof: true,
+            max_roof: None,
+            movement: &movement,
+        };
+        let solutions = run(&req).unwrap();
+        assert_eq!(solutions.iter().filter(|s| s.mark == Mark::Spin).count(), 201);
+    }
+}

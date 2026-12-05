@@ -305,7 +305,7 @@ fn reduce(pages: &[Page]) -> Result<Page, String> {
     field.rows.resize(64, [EMPTY; WIDTH]);
     // Visible row -> original row.
     let mut rows: Vec<usize> = (0..64).collect();
-    let mut full = vec![false; 64];
+    let mut full = [false; 64];
     for page in pages {
         if let Some(op) = page.op.filter(|_| page.lock) {
             for (x, y) in op.placement().cells() {

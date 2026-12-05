@@ -144,7 +144,7 @@ impl Bits {
         let mut i = start;
         let end = start + len;
         while i < end {
-            if i % 64 == 0 && i + 64 <= end {
+            if i.is_multiple_of(64) && i + 64 <= end {
                 n += self.words[(i / 64) as usize].count_ones() as u64;
                 i += 64;
             } else {
@@ -159,7 +159,7 @@ impl Bits {
         let mut i = start;
         let end = start + len;
         while i < end {
-            if i % 64 == 0 && i + 64 <= end {
+            if i.is_multiple_of(64) && i + 64 <= end {
                 self.words[(i / 64) as usize] = u64::MAX;
                 i += 64;
             } else {

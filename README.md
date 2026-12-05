@@ -1,45 +1,71 @@
 # tetris-finger
 
-[solution-finder](https://github.com/knewjade/solution-finder)（knewjade 氏, MIT）の
-パーフェクトクリア探索を Rust で書き直したものです。
-現時点では **`path` コマンド**（パターンから組めるパフェ手順をすべて列挙）を実装しています。
+[solution-finder](https://github.com/knewjade/solution-finder)（knewjade 氏, MIT）を Rust で書き直したものです。
+速度を最優先にしています。**コマンド名とオプションは solution-finder と互換**で、
+`java -jar sfinder.jar <command> ...` を `tetris-finger <command> ...` に置き換えれば動きます。
+出力ファイルの形式は `path` の CSV 以外は独自です（内容は同じ情報を含みます）。
 
-- コマンドライン引数・入力ファイル形式・CSV 出力形式は solution-finder の `path` と互換です。
-  `java -jar sfinder.jar path ...` を `tetris-finger path ...` に置き換えるだけで動きます。
-- 出力される解の集合は solution-finder と一致することを差分テストで確認しています（後述）。
+| コマンド | 内容 | solution-finder との一致 |
+|---|---|---|
+| `path` | パターンから組めるパフェ手順をすべて列挙 | 解の集合が一致（fuzz テスト） |
+| `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン | 成功率・ツリーが一致 |
+| `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | ドキュメントの例 8 件中 7 件一致 |
+| `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致 |
+| `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
+| `ren` (`combo`) | REN を最も長く続ける置き方 | 最大 REN 数が一致 |
+| `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | `util seq` は一致 |
 
 ## 使い方
 
 ```bash
 cargo build --release
-./target/release/tetris-finger path -fp input/field.txt -p 'LJITZSTSJZ' -o output/path.csv
-# => output/path_unique.csv
+./target/release/tetris-finger path -t v115@... -p 'LJITZSTSJZ' -o output/path.csv
+./target/release/tetris-finger percent -t v115@... -p '*p7' -c 4
+./target/release/tetris-finger spin -t v115@zgD8FeE8EeF8DeG8CeH8LeAgH -p '*p7' -ft 4
+./target/release/tetris-finger <command> --help   # オプション一覧
 ```
+
+共通オプション:
 
 | オプション | 説明 |
 |---|---|
-| `-fp, --field-path` | フィールドファイル（1 行目が消去ライン数、以降は上から下へ `_`=空き / それ以外=ブロック） |
-| `-c, --clear-line` | 消去ライン数（ファイルの指定より優先、1〜10） |
-| `-p, --patterns` / `-pp, --patterns-path` | ミノ順パターン（`;` 区切り / ファイルは 1 行 1 パターン） |
+| `-t, --tetfu` / `-P, --page` | テト譜（v115）と読み込むページ。コメントの `#Q=` やオプションも読み取ります |
+| `-fp, --field-path` | フィールドファイル（1 行目が消去ライン数、以降は上から下へ `_`=空き / それ以外=ブロック。テト譜も可） |
+| `-p, --patterns` / `-pp, --patterns-path` | ミノ順パターン（`TIJLOSZ`, `*`, `*p7`, `*!`, `[SZ]`, `[^T]`, `[TIJ]p2` …） |
 | `-H, --hold` | `use`（既定）/ `avoid` |
-| `-d, --drop` | `softdrop`（既定）/ `harddrop` / `softdrop180` |
-| `-K, --kicks` | `srs`（既定）/ `nokicks` / `@ファイル`（solution-finder の `.properties` 形式） |
-| `-o, --output-base` | 出力ベース名（`xxx.csv` → `xxx_unique.csv`） |
+| `-d, --drop` | `softdrop`（既定）/ `harddrop` / `softdrop180` / `t-softdrop`（`cover` では `tsz`〜`tst` も） |
+| `-K, --kicks` | `srs`（既定）/ `nokicks` / `@ファイル`（`.properties` 形式） |
+| `-o, --output-base` | 出力先（`-` で標準出力） |
 | `-th, --threads` | スレッド数（0 以下で全コア） |
 | `-lp, --log-path` | ログファイル |
 
-パターン構文は solution-finder と同じです: `TIJLOSZ`, `*`, `*p7`, `*!`, `[SZ]`, `[^T]`, `[TIJ]p2`, `[TIJ]!`。
+`path` の CSV は `ミノ,回転,x,y` を組み立て順に `;` で並べたものです（座標はそのミノを置く時点の盤面基準）。
+solution-finder と違い、**入力パターンのミノ順（ホールド込み）で実際に組める順**で出力します。
 
-CSV の各行は 1 つの解で、`ミノ,回転,x,y` を組み立て順に `;` で並べたものです
-（座標はそのミノを置く時点の盤面基準、回転は `0`/`R`/`2`/`L`）。
-solution-finder はミノ順と無関係な組み立て順を出力しますが、tetris-finger は
-**入力パターンのミノ順（ホールド込み）で実際に組める順**で出力します。
+### `spin` について
 
-### まだ実装していないもの
+solution-finder の `spin` と同じ考え方（ライン埋め → 足場 → T → 屋根、各ミノが必要なことの確認）を
+別のアルゴリズムで実装しています。
 
-`--tetfu`（テト譜入力）、`--format html` などの他形式、`--max-layer 2`（minimal）、
-`--reserved`、T スピン系の `--drop`、`percent` / `setup` / `ren` などの他コマンド。
-指定するとエラーメッセージを出して終了します。
+1. T の位置と T で消す行（`-c` 行以上）、T より先に消える行を決め、それらの空きマスと
+   T スピンに必要な隅を完全被覆で埋めます（一番下の空きマスを覆うミノから選ぶので重複なし）。
+2. 浮いているミノがあれば、その真下を支える足場ミノを最小数だけ追加します。
+3. 他のミノを何らかの順で積めて、T が回転で入り 3 隅が埋まれば `O`。入れなければ屋根を探します。
+   屋根は「それ以上減らせない組」をすべて列挙します（`-mr` で数を制限）。
+4. T の消去に関わらないミノが、隅・支え・T の回転入れのどれかに必要かを確認し、不要なものを含む解は捨てます。
+
+`-f strict`（既定）/ `ignore-t` / `none` で `O` / `X` / `-` の表示を絞り込めます。
+FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック番号）です。
+
+### 実装していないもの・違い
+
+* `path --max-layer 2`（minimal）、`--format html`、`--reserved`
+* `util fig`（画像出力）、`verify` 系
+* `cover` の `-sb`（初期 B2B）と `-P`（優先度）は警告を出して無視します
+* `setup` で free マスと穴除外・操作（`-op`）を組み合わせた 1 ケースで件数が異なります（20 / 14）
+* `ren` は最大 REN 数は一致しますが、列挙する解の選び方が異なります
+* `spin` はフィールド高さの上限付近の到達判定などで、まれに数件の差があります
+  （1107 件のケースで 3 件不足・5 件多い）。また、途中のライン消去で分かれるミノ（separable）は足場・屋根に使いません
 
 ## しくみ
 
@@ -53,6 +79,13 @@ src/
   pack.rs     空きマスを埋めるミノ集合の列挙（完全被覆）
   buildup.rs  ミノ集合を、パターンのミノ順とホールドで実際に積めるかの判定
   path.rs     path コマンド本体（rayon で並列化）
+  percent.rs  percent: 組める手の和集合グラフ（StackGraph）とミノ順オートマトンの積をメモ化して評価
+  cover.rs    cover: テト譜の配置を元座標のミノ集合に戻し、percent と同じ評価器を使う
+  setup.rs    setup: fill マスの完全被覆 + 積める順の数え上げ
+  spin.rs     spin: T 位置ごとの完全被覆 → 足場 → 屋根 → 必要性の確認
+  ren.rs      ren: (盤面, 位置, ホールド) をメモ化した最長 REN 探索
+  fumen.rs    テト譜（v115）のエンコード・デコード
+  app/        コマンドライン（オプション解析・出力）
 ```
 
 1. **ミノ集合の列挙（pack.rs）**: 「一番下・左の空きマスを覆うミノ」を順に選ぶ完全被覆探索。
@@ -71,13 +104,24 @@ src/
 
 同じマシン（4 コア）で、Java は `java -jar sfinder.jar`（JVM 起動を含む）、tetris-finger はリリースビルドで計測した壁時計時間です。
 
-| ケース | solution-finder 1.43 | tetris-finger | 解の数 |
+| コマンド / ケース | solution-finder 1.43 | tetris-finger | 結果 |
 |---|---|---|---|
-| tetrilab の実データ（4 段、`LJITZSTSJZ`、ホールドあり） | 1.88 s | 0.11 s | 418（一致） |
-| 5 段、`SLZI,*p7`、ホールドなし | 2.80 s | 0.07 s | 202（一致） |
-| 4 段、`OLZJIJLSJT`、ホールドあり | 3.19 s | 0.07 s | 481（一致） |
-| tetrilab の盤面で `*p7,*p3` | 10 分で終わらず | 1.35 s | 48,559 |
-| 空の 4 段、`*p7,*p4` | 10 分で終わらず | 19 s | 438,791 |
+| path: tetrilab の実データ（4 段、`LJITZSTSJZ`） | 1.88 s | 0.11 s | 418 件（一致） |
+| path: 5 段、`SLZI,*p7`、ホールドなし | 2.80 s | 0.07 s | 202 件（一致） |
+| path: tetrilab の盤面で `*p7,*p3` | 10 分で終わらず | 1.35 s | 48,559 件 |
+| path: 空の 4 段、`*p7,*p4` | 10 分で終わらず | 19 s | 438,791 件 |
+| percent: fuzz の 1 ケース | 5.8 s | 0.006 s | 一致 |
+| cover: ドキュメントの例 | 約 0.2 s | 約 0.004 s | 一致 |
+| setup: ドキュメントの例 | 0.2〜0.8 s | 0.004〜0.009 s | 一致 |
+| spin: ドキュメントの例（`-ft 4`） | 0.41 s | 0.017 s | 201 件（一致） |
+| spin: 4 段の V 字地形、`*p7` | 3.0 s | 0.3 s | 1107 件中 1104 件一致 |
+
+### パリティについて
+
+市松模様のパリティは、途中のライン消去で分かれるミノ（separable）があると色が変わるため使えません
+（実際にテストケースで解が欠けました）。代わりに**列パリティ**（偶数列と奇数列のブロック数の差。
+L/J と縦 T は ±2、縦 I は ±4）を `pack.rs` の枝刈りに入れています。
+`path` の候補数は変わらなかったため、目に見える速度向上はありませんでした。
 
 ## 検証
 
@@ -90,6 +134,8 @@ CSV を元座標のミノ配置の集合に戻して比較し、各手順が合�
 python3 scripts/compare.py FIELD.txt sfinder_unique.csv tetris-finger_unique.csv --sequence LJITZSTSJZ
 # ランダムな盤面・パターン・ホールド有無・ドロップ種別・キックで差分テスト
 python3 scripts/fuzz.py path/to/sfinder.jar 150 42
+# percent の差分テスト
+python3 scripts/fuzz_percent.py path/to/sfinder.jar 20 1
 ```
 
 ## ライセンス

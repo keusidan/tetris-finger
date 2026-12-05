@@ -237,7 +237,7 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
 }
 
 /// Any valid stacking order of the set, if there is one.
-fn stack_order(builder: &mut Builder, ctx: &BuildContext, pieces: &[&PackPiece]) -> Option<Vec<u8>> {
+pub fn stack_order(builder: &mut Builder, ctx: &BuildContext, pieces: &[&PackPiece]) -> Option<Vec<u8>> {
     // Sequences that allow everything: one `*` element per piece.
     let any = Pattern { source: String::new(), elements: vec![crate::pattern::Element { set: crate::pattern::ALL_PIECES, count: 1 }; pieces.len()] };
     // `*` draws one of each piece type; repeated elements allow duplicates.

@@ -121,25 +121,20 @@ pub struct LoadedField {
     pub field: ColorField,
     /// Clear line / height from the first line of a field file, if any.
     pub file_height: Option<usize>,
-    /// The fumen pages, when loaded from fumen.
-    pub source_fumen: Option<String>,
 }
 
 /// Load the field, merging options from the fumen comment into `opts`.
 pub fn load_field(opts: &mut Opts, spec: Spec, require_height_line: bool) -> Result<LoadedField, String> {
     if let Some(data) = opts.get("tetfu").map(str::to_owned) {
         let pages = fumen::decode(&data)?;
-        let page = match opts.int("page")? {
-            None => 1,
-            Some(p) => p,
-        };
+        let page = opts.int("page")?.unwrap_or(1);
         if page < 1 || page as usize > pages.len() {
             return Err(format!("Page of fumen is out of range: page={page}, pages={}", pages.len()));
         }
         let page = &pages[page as usize - 1];
         let comment = page.comment.trim();
-        let comment_args: Vec<String> = if comment.starts_with("#Q=") {
-            let pieces: String = comment[3..]
+        let comment_args: Vec<String> = if let Some(rest) = comment.strip_prefix("#Q=") {
+            let pieces: String = rest
                 .to_ascii_uppercase()
                 .chars()
                 .filter(|c| "TIOSZLJ*".contains(*c))
@@ -155,7 +150,7 @@ pub fn load_field(opts: &mut Opts, spec: Spec, require_height_line: bool) -> Res
         opts.add_fallback(spec, &comment_args);
         let mut field = page.field_with_piece();
         field.rows.truncate(FUMEN_HEIGHT);
-        return Ok(LoadedField { field, file_height: None, source_fumen: Some(data) });
+        return Ok(LoadedField { field, file_height: None });
     }
 
     let path = opts.get("field-path").unwrap_or("input/field.txt").to_owned();
@@ -184,7 +179,7 @@ pub fn load_field(opts: &mut Opts, spec: Spec, require_height_line: bool) -> Res
         return Err("Cannot read clear-line from field file".to_owned());
     }
     let field = ColorField::from_text_rows(&lines)?;
-    Ok(LoadedField { field, file_height, source_fumen: None })
+    Ok(LoadedField { field, file_height })
 }
 
 pub fn load_patterns(opts: &Opts) -> Result<Vec<Pattern>, String> {
@@ -261,6 +256,9 @@ pub fn write_output(path: &Path, text: &str) -> Result<(), String> {
 
 /// `base` with its extension replaced by `ext` (`output/x.html` + `csv` → `output/x.csv`).
 pub fn with_extension(base: &str, ext: &str) -> PathBuf {
+    if base == "-" {
+        return PathBuf::from("-");
+    }
     let sep = base.rfind(['/', '\\']).map_or(0, |i| i + 1);
     match base[sep..].rfind('.') {
         Some(dot) => PathBuf::from(format!("{}.{ext}", &base[..sep + dot])),

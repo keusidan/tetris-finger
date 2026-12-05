@@ -123,7 +123,7 @@ impl ColorField {
     /// Remove full rows (all cells non-empty); returns how many.
     pub fn clear_lines(&mut self) -> usize {
         let before = self.rows.len();
-        self.rows.retain(|r| r.iter().any(|&c| c == EMPTY));
+        self.rows.retain(|r| r.contains(&EMPTY));
         let cleared = before - self.rows.len();
         self.rows.resize(before, [EMPTY; WIDTH]);
         cleared

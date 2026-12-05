@@ -6,6 +6,7 @@ pub mod path;
 pub mod percent;
 pub mod ren;
 pub mod setup;
+pub mod spin;
 pub mod util;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -23,6 +24,7 @@ COMMANDS:
     cover     Which sequences can build each given setup (fumen)
     ren       Placements that keep the combo (REN) going the longest
     setup     Every way to fill the given cells (fill / margin / free)
+    spin      Piece sets that complete a T-spin (with roof search)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
     help      Show this help (use `<command> --help` for options)
 "
@@ -36,6 +38,7 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
         Some("cover") => cover::run(&args[1..]),
         Some("ren" | "combo") => ren::run(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
+        Some("spin") => spin::run(&args[1..]),
         Some("util") => util::run(&args[1..]),
         Some("-v" | "--version" | "version") => {
             println!("tetris-finger {VERSION}");

@@ -243,7 +243,7 @@ const EVEN_COLUMNS: Grid = {
     let mut mask: Grid = 0;
     let mut i = 0;
     while i < crate::field::MAX_HEIGHT * WIDTH {
-        if i % WIDTH % 2 == 0 {
+        if (i % WIDTH).is_multiple_of(2) {
             mask |= 1 << i;
         }
         i += 1;

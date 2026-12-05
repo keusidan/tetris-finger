@@ -52,6 +52,26 @@ pub enum TSpin {
     Regular,
 }
 
+/// Name of a T-spin form (solution-finder's naming).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TSpinName {
+    Regular,
+    Iso,
+    Neo,
+    Fin,
+}
+
+impl TSpinName {
+    pub fn name(self) -> &'static str {
+        match self {
+            TSpinName::Regular => "Regular",
+            TSpinName::Iso => "ISO",
+            TSpinName::Neo => "NEO",
+            TSpinName::Fin => "FIN",
+        }
+    }
+}
+
 /// Reachable axis positions for one piece: `pos[rotation][x]` bit `y`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReachMap {
@@ -297,22 +317,35 @@ impl Movement {
     /// can be a rotation (from a reachable position, using the first kick that fits).
     /// Both front corners filled, or the 1x2 kick, makes it a regular T-spin.
     pub fn tspin(&self, cols: &Columns, placement: &Placement, height: usize, map: &mut Option<ReachMap>) -> TSpin {
+        self.tspin_named(cols, placement, height, map).0
+    }
+
+    /// Like [`Movement::tspin`], also naming the best rotation into the slot
+    /// (regular over mini, then FIN / NEO / ISO over unnamed).
+    pub fn tspin_named(&self, cols: &Columns, placement: &Placement, height: usize, map: &mut Option<ReachMap>) -> (TSpin, TSpinName) {
+        let none = (TSpin::None, TSpinName::Regular);
         if placement.piece != Piece::T || self.hard_only(Piece::T) {
-            return TSpin::None;
+            return none;
         }
         let (x, y) = (placement.x as i32, placement.y as i32);
         let filled = |dx: i32, dy: i32| cols.is_filled(x + dx, y + dy);
         let corners = [(-1, 1), (1, 1), (1, -1), (-1, -1)];
         if corners.iter().filter(|&&(dx, dy)| filled(dx, dy)).count() < 3 {
-            return TSpin::None;
+            return none;
         }
+        let front = match placement.rotation {
+            Rotation::Spawn => [(-1, 1), (1, 1)],
+            Rotation::Right => [(1, 1), (1, -1)],
+            Rotation::Reverse => [(-1, -1), (1, -1)],
+            Rotation::Left => [(-1, 1), (-1, -1)],
+        };
+        let front_filled = front.iter().all(|&(dx, dy)| filled(dx, dy));
         let map = map.get_or_insert_with(|| self.reach_map(cols, Piece::T, height));
         let target_free = Self::free_map(cols, Piece::T, placement.rotation);
         let fits = |px: i32, py: i32| {
             (0..WIDTH as i32).contains(&px) && (0..32).contains(&py) && target_free[px as usize] & (1 << py) != 0
         };
-        let mut spun = false;
-        let mut big_kick = false;
+        let mut best = none;
         for &direction in &self.directions {
             let Some(from) = Rotation::ALL.into_iter().find(|&r| direction.apply(r) == placement.rotation) else {
                 continue;
@@ -327,22 +360,25 @@ impl Movement {
                 if kicks[..k].iter().any(|&(ex, ey)| fits(sx + ex as i32, sy + ey as i32)) {
                     continue;
                 }
-                spun = true;
-                if kx.abs() == 1 && ky.abs() == 2 {
-                    big_kick = true;
+                let big_kick = kx.abs() == 1 && ky.abs() == 2;
+                let kind = if front_filled || big_kick { TSpin::Regular } else { TSpin::Mini };
+                // Named double forms: rotating out of Reverse into a vertical T.
+                let name = if from == Rotation::Reverse && matches!(placement.rotation, Rotation::Left | Rotation::Right) {
+                    match k {
+                        3 if front_filled => TSpinName::Iso,
+                        3 => TSpinName::Neo,
+                        4 => TSpinName::Fin,
+                        _ => TSpinName::Regular,
+                    }
+                } else {
+                    TSpinName::Regular
+                };
+                if (kind, name) > best {
+                    best = (kind, name);
                 }
             }
         }
-        if !spun {
-            return TSpin::None;
-        }
-        let front = match placement.rotation {
-            Rotation::Spawn => [(-1, 1), (1, 1)],
-            Rotation::Right => [(1, 1), (1, -1)],
-            Rotation::Reverse => [(-1, -1), (1, -1)],
-            Rotation::Left => [(-1, 1), (-1, -1)],
-        };
-        if front.iter().all(|&(dx, dy)| filled(dx, dy)) || big_kick { TSpin::Regular } else { TSpin::Mini }
+        best
     }
 
     /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?
@@ -398,6 +434,20 @@ mod tests {
         assert!(Movement::on_ground(&c, &t));
         assert!(check(&rows, t, DropType::Softdrop));
         assert!(!check(&rows, t, DropType::Harddrop));
+    }
+
+    #[test]
+    fn tsd_slot_is_a_regular_tspin() {
+        let (c, h) = cols(&["__________", "X_________", "___XXXXXXX", "X_XXXXXXXX"]);
+        let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let t = Placement { piece: Piece::T, rotation: Rotation::Reverse, x: 1, y: 1 };
+        assert_eq!(m.tspin(&c, &t, h, &mut None), TSpin::Regular);
+        // Hard drop only: no spin.
+        let hard = Movement::new(RotationSystem::srs(), DropType::Harddrop).unwrap();
+        assert_eq!(hard.tspin(&c, &t, h, &mut None), TSpin::None);
+        // An open slot (no corners) is not a spin.
+        let (open, h2) = cols(&["__________", "__________", "___XXXXXXX", "X_XXXXXXXX"]);
+        assert_eq!(m.tspin(&open, &Placement { piece: Piece::T, rotation: Rotation::Spawn, x: 1, y: 2 }, h2, &mut None), TSpin::None);
     }
 
     #[test]

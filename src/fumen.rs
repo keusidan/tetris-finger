@@ -268,7 +268,7 @@ pub fn decode(input: &str) -> Result<Vec<Page>, String> {
             }
             // Clear full lines (visible rows only).
             let mut rows: Vec<[i32; WIDTH]> =
-                current[..FUMEN_HEIGHT].iter().copied().filter(|row| row.iter().any(|&c| c == 0)).collect();
+                current[..FUMEN_HEIGHT].iter().copied().filter(|row| row.contains(&0)).collect();
             rows.resize(FUMEN_HEIGHT, [0; WIDTH]);
             let garbage = current[FUMEN_HEIGHT];
             current = rows;
