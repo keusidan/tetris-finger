@@ -7,7 +7,7 @@ use tetris_finger::fumen::{self, Page};
 use tetris_finger::pattern::Sequences;
 use tetris_finger::piece::{Piece, Placement};
 use tetris_finger::reach::{DropType, Movement, TSpin};
-use tetris_finger::spin::{self, Mark, SpinRequest, SpinSolution};
+use tetris_finger::spin::{self, Mark, Placed, SpinRequest, SpinSolution};
 
 pub const SPEC: Spec = &[
     ("h", "help", Kind::Flag),
@@ -141,7 +141,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let ops = s.operations();
         let mut base = field.clone();
         base.rows.resize(margin.max(base.height()), [EMPTY; WIDTH]);
-        let to_op = |p: &Placement| fumen::PageOp { piece: p.piece, rotation: p.rotation, x: p.x, y: p.y };
+        let to_op = |p: &Placed| fumen::PageOp { piece: p.piece, rotation: p.rotation, x: p.x, y: p.y };
         let data = if split {
             let pages: Vec<Page> = ops
                 .iter()
@@ -149,10 +149,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .map(|(i, p)| {
                     let mut f = base.clone();
                     for q in &ops[..i] {
-                        f.put(q, piece_color(q.piece));
+                        f.put_cells(&q.cells(), piece_color(q.piece));
+                    }
+                    // A piece split by cleared rows cannot be a page piece: draw its blocks.
+                    let split_piece = p.gap != 0;
+                    if split_piece {
+                        f.put_cells(&p.cells(), piece_color(p.piece));
                     }
                     let mut page = Page::new(f);
-                    page.op = Some(to_op(p));
+                    page.op = if split_piece { None } else { Some(to_op(p)) };
                     page.lock = false;
                     page
                 })
@@ -161,10 +166,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         } else {
             let mut f: ColorField = base.clone();
             for q in &ops[..ops.len() - 1] {
-                f.put(q, piece_color(q.piece));
+                f.put_cells(&q.cells(), piece_color(q.piece));
             }
             let mut page = Page::new(f);
-            page.op = Some(to_op(&s.t));
+            page.op = Some(to_op(&Placed::from(s.t)));
             page.lock = false;
             fumen::encode(&[page])
         };
@@ -172,13 +177,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let mini = |s: &SpinSolution| s.kind == TSpin::Mini;
     let name = |s: &SpinSolution| if mini(s) { "Mini".to_owned() } else { s.name.name().to_owned() };
-    let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(&s.fill).chain(&s.roof).map(label).collect::<Vec<_>>().join(" ");
+    let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(label).collect::<Vec<_>>().join(" ");
 
     let base_name = opts.get("output-base").unwrap_or("output/spin.html").to_owned();
     if format == "csv" {
         let mut text = String::from("fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n");
         for s in &solutions {
-            let used: String = std::iter::once(&s.t).chain(&s.fill).chain(&s.roof).map(|p| p.piece.name()).collect();
+            let used: String = std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(|p| p.piece.name()).collect();
             text.push_str(&format!(
                 "{},{},{used},{},{},{},{},{},{},{},{},{},{}\n",
                 link(s),

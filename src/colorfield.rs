@@ -113,7 +113,11 @@ impl ColorField {
     }
 
     pub fn put(&mut self, placement: &Placement, color: u8) {
-        for (x, y) in placement.cells() {
+        self.put_cells(&placement.cells(), color);
+    }
+
+    pub fn put_cells(&mut self, cells: &[(i8, i8)], color: u8) {
+        for &(x, y) in cells {
             if x >= 0 && y >= 0 {
                 self.set(x as usize, y as usize, color);
             }

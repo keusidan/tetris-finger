@@ -24,6 +24,68 @@ use crate::reach::{Movement, TSpin, TSpinName};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
+/// A piece position that may be split by rows cleared before it is placed (solution-finder's
+/// separable minos): `gap` holds, for each step between two rows of the piece, how many
+/// cleared rows lie in between (2 bits per step, lowest step first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Placed {
+    pub base: Placement,
+    pub gap: u8,
+}
+
+impl std::ops::Deref for Placed {
+    type Target = Placement;
+    fn deref(&self) -> &Placement {
+        &self.base
+    }
+}
+
+impl From<Placement> for Placed {
+    fn from(base: Placement) -> Placed {
+        Placed { base, gap: 0 }
+    }
+}
+
+impl Placed {
+    /// Extra rows inserted below the piece's local row `dy`.
+    fn offset(&self, dy: i8) -> i8 {
+        let min_y = self.base.shape().min_y;
+        (0..(dy - min_y)).map(|k| ((self.gap >> (2 * k)) & 3) as i8).sum()
+    }
+
+    pub fn cells(&self) -> [(i8, i8); 4] {
+        self.base.shape().cells.map(|(dx, dy)| (self.base.x + dx, self.base.y + dy + self.offset(dy)))
+    }
+
+    /// Rows that must already be cleared when the piece is placed.
+    pub fn need(&self) -> u16 {
+        if self.gap == 0 {
+            return 0;
+        }
+        let cells = self.cells();
+        let (lo, hi) = cells.iter().fold((i8::MAX, i8::MIN), |(lo, hi), c| (lo.min(c.1), hi.max(c.1)));
+        let mut using = 0u16;
+        for c in cells {
+            using |= 1 << c.1;
+        }
+        (lo..=hi).fold(0u16, |m, y| if using & (1 << y) == 0 { m | 1 << y } else { m })
+    }
+}
+
+pub trait CellsOf {
+    fn cells_of(&self) -> [(i8, i8); 4];
+}
+impl CellsOf for Placement {
+    fn cells_of(&self) -> [(i8, i8); 4] {
+        self.cells()
+    }
+}
+impl CellsOf for Placed {
+    fn cells_of(&self) -> [(i8, i8); 4] {
+        self.cells()
+    }
+}
+
 pub struct SpinRequest<'a> {
     /// Fixed blocks.
     pub field: Grid,
@@ -67,11 +129,11 @@ pub struct SpinSolution {
     pub mark: Mark,
     pub t: Placement,
     /// Pieces that fill the cleared rows and the T corners, then scaffolds that hold them up.
-    pub fill: Vec<Placement>,
+    pub fill: Vec<Placed>,
     /// Extra pieces that let the T spin in.
-    pub roof: Vec<Placement>,
+    pub roof: Vec<Placed>,
     /// Fill and roof pieces in a valid build order (empty when unbuildable).
-    pub order: Vec<Placement>,
+    pub order: Vec<Placed>,
     pub kind: TSpin,
     pub name: TSpinName,
     /// Lines cleared by the T-spin.
@@ -88,19 +150,19 @@ impl SpinSolution {
     }
 
     /// All pieces in placement order (T last).
-    pub fn operations(&self) -> Vec<Placement> {
+    pub fn operations(&self) -> Vec<Placed> {
         let mut ops = if self.order.is_empty() {
             self.fill.iter().chain(&self.roof).copied().collect()
         } else {
             self.order.clone()
         };
-        ops.push(self.t);
+        ops.push(Placed::from(self.t));
         ops
     }
 }
 
-fn mask_of(p: &Placement) -> Grid {
-    p.cells().iter().fold(0, |m, &(x, y)| m | bit(x as usize, y as usize))
+fn mask_of<P: CellsOf>(p: &P) -> Grid {
+    p.cells_of().iter().fold(0, |m, &(x, y)| m | bit(x as usize, y as usize))
 }
 
 fn rows_of(mask: Grid, height: usize) -> u16 {
@@ -115,8 +177,9 @@ fn remove(counter: PieceCounter, piece: Piece) -> PieceCounter {
     PieceCounter(counter.0 - (1u64 << (piece.index() * 8)))
 }
 
-/// Every in-area placement of every piece (canonical rotations) that avoids `blocked`.
-fn all_placements(height: usize, blocked: Grid, piece_filter: impl Fn(Piece) -> bool) -> Vec<Placement> {
+/// Every in-area placement of every piece (canonical rotations) that avoids `blocked`;
+/// with `separable`, also the placements split by cleared rows (never for the T).
+fn all_placements(height: usize, blocked: Grid, piece_filter: impl Fn(Piece) -> bool, separable: bool) -> Vec<Placed> {
     let mut out = Vec::new();
     for piece in Piece::ALL {
         if !piece_filter(piece) {
@@ -125,11 +188,16 @@ fn all_placements(height: usize, blocked: Grid, piece_filter: impl Fn(Piece) -> 
         let rotations: &[Rotation] = if piece == Piece::T { &Rotation::ALL } else { piece.canonical_rotations() };
         for &rotation in rotations {
             let s = shape(piece, rotation);
-            for y in -(s.min_y as i32)..(height as i32 - s.max_y as i32) {
-                for x in -(s.min_x as i32)..(WIDTH as i32 - s.max_x as i32) {
-                    let p = Placement { piece, rotation, x: x as i8, y: y as i8 };
-                    if mask_of(&p) & blocked == 0 {
-                        out.push(p);
+            let steps = (s.max_y - s.min_y) as u32;
+            let patterns: u32 = if separable && piece != Piece::T { 1 << (2 * steps) } else { 1 };
+            for gap in 0..patterns {
+                let total: i32 = (0..steps).map(|k| ((gap >> (2 * k)) & 3) as i32).sum();
+                for y in -(s.min_y as i32)..(height as i32 - s.max_y as i32 - total) {
+                    for x in -(s.min_x as i32)..(WIDTH as i32 - s.max_x as i32) {
+                        let p = Placed { base: Placement { piece, rotation, x: x as i8, y: y as i8 }, gap: gap as u8 };
+                        if mask_of(&p) & blocked == 0 {
+                            out.push(p);
+                        }
                     }
                 }
             }
@@ -138,15 +206,15 @@ fn all_placements(height: usize, blocked: Grid, piece_filter: impl Fn(Piece) -> 
     out
 }
 
-fn pack_piece(p: &Placement, height: usize) -> PackPiece {
+fn pack_piece(p: &Placed, height: usize) -> PackPiece {
     let mask = mask_of(p);
-    PackPiece { piece: p.piece, rotation: p.rotation, x: p.x, axis_row: p.y as u8, mask, using: rows_of(mask, height), need: 0 }
+    PackPiece { piece: p.piece, rotation: p.rotation, x: p.x, axis_row: p.y as u8, mask, using: rows_of(mask, height), need: p.need() }
 }
 
 struct Search<'a> {
     req: &'a SpinRequest<'a>,
     /// Non-T-capable placements avoiding the field.
-    pieces: Vec<Placement>,
+    pieces: Vec<Placed>,
     masks: Vec<Grid>,
     by_cell: Vec<Vec<u32>>,
     field_def: FieldDef,
@@ -155,6 +223,10 @@ struct Search<'a> {
 
 struct Cover<'s> {
     s: &'s Search<'s>,
+    /// Rows cleared before the T: only those may lie inside a split piece.
+    extra: u16,
+    /// Cells of the cleared rows: the pieces filling them are never split.
+    line_cells: Grid,
     blocked: Grid,
     required: Grid,
     avail: PieceCounter,
@@ -173,7 +245,9 @@ impl Cover<'_> {
         }
         for &i in &self.s.by_cell[uncovered.trailing_zeros() as usize] {
             let m = self.s.masks[i as usize];
-            if m & (used | self.blocked) != 0 {
+            if m & (used | self.blocked) != 0 || self.s.pieces[i as usize].need() & !self.extra != 0
+                || (self.s.pieces[i as usize].need() != 0 && m & self.line_cells != 0)
+            {
                 continue;
             }
             let next = counter.add(self.s.pieces[i as usize].piece);
@@ -201,7 +275,7 @@ pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
     let field = req.field & area;
     let fill_rows: u16 = (req.fill_bottom..req.fill_top.min(req.height)).fold(0, |r, y| r | 1 << y);
 
-    let pieces = all_placements(req.height, field, |p| p != Piece::T || req.pieces.get(Piece::T) >= 2);
+    let pieces = all_placements(req.height, field, |p| p != Piece::T || req.pieces.get(Piece::T) >= 2, true);
     let masks: Vec<Grid> = pieces.iter().map(mask_of).collect();
     let mut by_cell = vec![Vec::new(); req.height * WIDTH];
     for (i, &m) in masks.iter().enumerate() {
@@ -225,8 +299,9 @@ pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
         any_order: crate::pattern::Sequences::new(vec![any], total.max(1)),
     };
 
-    let ts: Vec<Placement> = all_placements(req.height, field, |p| p == Piece::T)
+    let ts: Vec<Placement> = all_placements(req.height, field, |p| p == Piece::T, false)
         .into_iter()
+        .map(|p| p.base)
         .filter(|t| {
             let rows = rows_of(mask_of(t), req.height);
             rows.count_ones() >= req.required_lines && rows & fill_rows != 0
@@ -332,7 +407,7 @@ fn search_rows(
             continue;
         }
         let corners = (0..open.len()).filter(|&i| choice & (1 << i) != 0).fold(0, |m, i| m | open[i]);
-        let cover = Cover { s, blocked: field | t_mask, required: base_required | corners, avail };
+        let cover = Cover { s, extra, line_cells: row_cells, blocked: field | t_mask, required: base_required | corners, avail };
         let mut sets: Vec<Vec<u32>> = Vec::new();
         cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen| {
             let mut key = chosen.to_vec();
@@ -392,15 +467,19 @@ fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: 
 fn all_necessary(s: &Search, sol: &SpinSolution, rows: u16) -> bool {
     let height = s.req.height;
     let field = s.field_def.grid;
-    let ops: Vec<Placement> = sol.fill.iter().chain(&sol.roof).copied().collect();
+    let ops: Vec<Placed> = sol.fill.iter().chain(&sol.roof).copied().collect();
     (0..ops.len()).all(|i| {
         let op = &ops[i];
         if rows_of(mask_of(op), height) & rows != 0 {
             return true;
         }
-        let others: Vec<Placement> = ops.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| *p).collect();
+        let others: Vec<Placed> = ops.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| *p).collect();
         let grid = others.iter().fold(field, |g, p| g | mask_of(p));
         let cleared = full_rows(grid, height);
+        // A piece split by a cleared row only exists while that row is cleared.
+        if others.iter().any(|p| p.need() & !cleared != 0) {
+            return true;
+        }
         let cols = Columns::from_grid(grid, height, cleared);
         let t_now = visible(&sol.t, height, cleared);
         let corners = [(-1, 1), (1, 1), (1, -1), (-1, -1)]
@@ -422,13 +501,13 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
     if full_rows(filled, height) != extra || full_rows(filled | t_mask, height) != rows | extra {
         return;
     }
-    let fill: Vec<Placement> = set.iter().map(|&i| s.pieces[i as usize]).collect();
+    let fill: Vec<Placed> = set.iter().map(|&i| s.pieces[i as usize]).collect();
     let mut remaining = avail;
     for p in &fill {
         remaining = remove(remaining, p.piece);
     }
     let lines = rows.count_ones();
-    let make = |mark, scaffold: &[Placement], roof: Vec<Placement>, order: Vec<Placement>, kind, name| {
+    let make = |mark, scaffold: &[Placed], roof: Vec<Placed>, order: Vec<Placed>, kind, name| {
         let all = scaffold.iter().chain(&roof).fold(filled, |g, p| g | mask_of(p)) | t_mask;
         let mut pieces = fill.clone();
         pieces.extend_from_slice(scaffold);
@@ -439,7 +518,7 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
     // Scaffolds: extra pieces under floating pieces (fewest first).
     // A supported set that cannot be stacked is still listed (as unbuildable) when its T spins in.
     let mut base_broken = false;
-    let variants: Vec<(Vec<Placement>, Vec<Placement>)> = if all_supported(field, &fill, t) {
+    let variants: Vec<(Vec<Placed>, Vec<Placed>)> = if all_supported(field, &fill, t) {
         match build_order(s, builder, &fill) {
             Some(order) => vec![(Vec::new(), order)],
             None => {
@@ -448,7 +527,7 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
             }
         }
     } else {
-        let found = search_scaffold(s, builder, t, extra, &fill, remaining);
+        let found = search_scaffold(s, builder, t, rows, extra, &fill, remaining);
         if found.is_empty() {
             return; // solution-finder drops fill sets it cannot support
         }
@@ -462,7 +541,7 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         let line_grid = set.iter().filter(|&&i| s.masks[i as usize] & row_cells != 0).fold(field, |g, &i| g | s.masks[i as usize]);
         let all_grid = filled;
         let cells = corner_cells(t, extra, height);
-        let count = |g: Grid| cells.iter().filter(|c| c.map_or(true, |b| g & b != 0)).count();
+        let count = |g: Grid| cells.iter().filter(|c| c.is_none_or(|b| g & b != 0)).count();
         if count(line_grid) >= 3 {
             0
         } else {
@@ -497,9 +576,9 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
             Some(m) => m.saturating_sub(used + 1).max(1).min(left.total() as usize),
         };
         if req.search_roof && max_roof > 0 {
-            let mut done: Vec<Placement> = fill.clone();
+            let mut done: Vec<Placed> = fill.clone();
             done.extend_from_slice(&scaffold);
-            let roofs = search_roof(s, builder, t, base, extra, &done, left, max_roof, forbidden, !broken);
+            let roofs = search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, !broken);
             if !roofs.is_empty() {
                 for (roof, order, kind, name) in roofs {
                     out.push(make(if broken { Mark::Unbuildable } else { Mark::Spin }, &scaffold, roof, order, kind, name));
@@ -535,21 +614,39 @@ fn corner_cells(t: &Placement, extra: u16, height: usize) -> Vec<Option<Grid>> {
 
 /// `p` as seen after `cleared` rows are gone.
 fn visible(p: &Placement, height: usize, cleared: u16) -> Placement {
-    crate::buildup::current_placement(&pack_piece(p, height), cleared)
+    crate::buildup::current_placement(&pack_piece(&Placed::from(*p), height), cleared)
 }
 
 /// Does every piece (and the T) rest on something: the floor, a block or another piece?
 /// (A necessary condition for stacking; full rows count as support.)
-fn all_supported(field: Grid, pieces: &[Placement], t: &Placement) -> bool {
+fn all_supported(field: Grid, pieces: &[Placed], t: &Placement) -> bool {
     first_unsupported(field, pieces, t).is_none()
 }
 
-fn first_unsupported(field: Grid, pieces: &[Placement], t: &Placement) -> Option<Placement> {
+/// The first piece (the T last) with no block under any of its cells; a piece split by cleared
+/// rows rests on the row below the gap.
+fn first_unsupported(field: Grid, pieces: &[Placed], t: &Placement) -> Option<Placed> {
     // The T comes last, so only the T may rest on anything; the others cannot rest on the T.
     let others = pieces.iter().fold(field, |g, p| g | mask_of(p));
-    pieces.iter().chain(std::iter::once(t)).copied().find(|p| {
+    let t_placed = Placed::from(*t);
+    pieces.iter().chain(std::iter::once(&t_placed)).copied().find(|p| {
         let own = mask_of(p);
-        !p.cells().iter().any(|&(x, y)| y == 0 || (others & !own) & bit(x as usize, y as usize - 1) != 0)
+        let need = p.need();
+        !p.cells().iter().any(|&(x, y)| {
+            let mut below = y as i32 - 1;
+            while below >= 0 && need & (1 << below) != 0 {
+                below -= 1;
+            }
+            below < 0 || (others & !own) & bit(x as usize, below as usize) != 0
+        })
+    })
+}
+
+/// Is the piece on the stack once the rows in `cleared` are gone?
+fn grounded(cols: &Columns, p: &Placed, cleared: u16) -> bool {
+    p.cells().iter().any(|&(x, y)| {
+        let cy = y as i32 - (cleared & ((1u16 << y) - 1)).count_ones() as i32;
+        cols.is_filled(x as i32, cy - 1)
     })
 }
 
@@ -561,7 +658,7 @@ fn t_spin(movement: &Movement, cols: &Columns, t: &Placement, height: usize) -> 
     movement.tspin_named(cols, t, height, &mut map)
 }
 
-fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placement]) -> Option<Vec<Placement>> {
+fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placed]) -> Option<Vec<Placed>> {
     if pieces.is_empty() {
         return Some(Vec::new());
     }
@@ -579,18 +676,19 @@ fn search_scaffold(
     s: &Search,
     builder: &mut Builder,
     t: &Placement,
+    rows: u16,
     extra: u16,
-    fill: &[Placement],
+    fill: &[Placed],
     remaining: PieceCounter,
-) -> Vec<(Vec<Placement>, Vec<Placement>)> {
+) -> Vec<(Vec<Placed>, Vec<Placed>)> {
     let height = s.req.height;
     let field = s.field_def.grid;
     let t_mask = mask_of(t);
-    let mut found: Vec<(Vec<Placement>, Vec<Placement>)> = Vec::new();
-    let mut solutions: FxHashSet<Vec<Placement>> = FxHashSet::default();
-    let mut level: Vec<Vec<Placement>> = vec![Vec::new()];
+    let mut found: Vec<(Vec<Placed>, Vec<Placed>)> = Vec::new();
+    let mut solutions: FxHashSet<Vec<Placed>> = FxHashSet::default();
+    let mut level: Vec<Vec<Placed>> = vec![Vec::new()];
     while !level.is_empty() {
-        let mut next_level: Vec<Vec<Placement>> = Vec::new();
+        let mut next_level: Vec<Vec<Placed>> = Vec::new();
         for chain in &level {
             let mut pieces = fill.to_vec();
             pieces.extend_from_slice(chain);
@@ -608,13 +706,13 @@ fn search_scaffold(
             let non_t = occupied & !t_mask;
             let own = mask_of(&floating);
             let under = floating.cells().iter().filter(|c| c.1 > 0).fold(0, |g, &(x, y)| g | bit(x as usize, y as usize - 1)) & !own;
-            let mut visited: FxHashSet<Placement> = FxHashSet::default();
+            let mut visited: FxHashSet<Placed> = FxHashSet::default();
             for (i, &m) in s.masks.iter().enumerate() {
                 if m & under == 0 || m & occupied != 0 {
                     continue;
                 }
                 let p = s.pieces[i];
-                if left.get(p.piece) == 0 || !visited.insert(p) || full_rows(non_t | m, height) != extra {
+                if left.get(p.piece) == 0 || p.need() & !extra != 0 || !visited.insert(p) || full_rows(non_t | m, height) != extra || full_rows(non_t | m | t_mask, height) != rows | extra {
                     continue;
                 }
                 let mut keys = chain.clone();
@@ -622,7 +720,7 @@ fn search_scaffold(
                 keys.sort();
                 let swapped = solutions.contains(&keys)
                     || chain.iter().any(|q| {
-                        let mut k: Vec<Placement> = keys.iter().filter(|x| *x != q).copied().collect();
+                        let mut k: Vec<Placed> = keys.iter().filter(|x| *x != q).copied().collect();
                         k.sort();
                         solutions.contains(&k)
                     });
@@ -647,7 +745,7 @@ fn search_scaffold(
     found
 }
 
-type Roofed = (Vec<Placement>, Vec<Placement>, TSpin, TSpinName);
+type Roofed = (Vec<Placed>, Vec<Placed>, TSpin, TSpinName);
 
 /// Smallest sets of extra pieces (each resting on the stack) that let the T spin in.
 #[allow(clippy::too_many_arguments)]
@@ -656,8 +754,9 @@ fn search_roof(
     builder: &mut Builder,
     t: &Placement,
     filled: Grid,
+    rows: u16,
     extra: u16,
-    done: &[Placement],
+    done: &[Placed],
     remaining: PieceCounter,
     max_roof: usize,
     forbidden: Grid,
@@ -665,15 +764,15 @@ fn search_roof(
 ) -> Vec<Roofed> {
     let height = s.req.height;
     let t_mask = mask_of(t);
-    let candidates: Vec<Placement> =
-        all_placements(height, filled | t_mask | forbidden, |p| remaining.get(p) > 0).into_iter().collect();
+    let candidates: Vec<Placed> =
+        all_placements(height, filled | t_mask | forbidden, |p| remaining.get(p) > 0, true).into_iter().filter(|p| p.need() & !extra == 0).collect();
 
     // Every inclusion-minimal roof: a set that works is not extended further (any
     // extra piece would be unnecessary).
     let mut found: Vec<Roofed> = Vec::new();
-    let mut seen: FxHashSet<Vec<Placement>> = FxHashSet::default();
-    let mut chosen: Vec<Placement> = Vec::new();
-    let ctx = RoofCtx { s, t, extra, done, candidates: &candidates, k: max_roof, check_build };
+    let mut seen: FxHashSet<Vec<Placed>> = FxHashSet::default();
+    let mut chosen: Vec<Placed> = Vec::new();
+    let ctx = RoofCtx { s, t, rows, extra, done, candidates: &candidates, k: max_roof, check_build };
     roof_dfs(&ctx, builder, filled, remaining, &mut chosen, &mut seen, &mut found);
     found
 }
@@ -681,9 +780,10 @@ fn search_roof(
 struct RoofCtx<'a> {
     s: &'a Search<'a>,
     t: &'a Placement,
+    rows: u16,
     extra: u16,
-    done: &'a [Placement],
-    candidates: &'a [Placement],
+    done: &'a [Placed],
+    candidates: &'a [Placed],
     k: usize,
     check_build: bool,
 }
@@ -693,8 +793,8 @@ fn roof_dfs(
     builder: &mut Builder,
     filled: Grid,
     remaining: PieceCounter,
-    chosen: &mut Vec<Placement>,
-    seen: &mut FxHashSet<Vec<Placement>>,
+    chosen: &mut Vec<Placed>,
+    seen: &mut FxHashSet<Vec<Placed>>,
     found: &mut Vec<Roofed>,
 ) {
     let height = c.s.req.height;
@@ -708,7 +808,7 @@ fn roof_dfs(
         }
         let (kind, name) = t_spin(c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);
         if kind != TSpin::None {
-            let all: Vec<Placement> = c.done.iter().chain(&key).copied().collect();
+            let all: Vec<Placed> = c.done.iter().chain(&key).copied().collect();
             if !c.check_build {
                 found.push((key, Vec::new(), kind, name));
             } else if let Some(order) = build_order(c.s, builder, &all) {
@@ -722,11 +822,11 @@ fn roof_dfs(
     }
     for p in c.candidates {
         let m = mask_of(p);
-        if m & (filled | t_mask) != 0 || remaining.get(p.piece) == 0 || !Movement::on_ground(&cols, &visible(p, height, c.extra)) {
+        if m & (filled | t_mask) != 0 || remaining.get(p.piece) == 0 || !grounded(&cols, p, c.extra) {
             continue;
         }
         let next = filled | m;
-        if full_rows(next, height) != c.extra {
+        if full_rows(next, height) != c.extra || full_rows(next | t_mask, height) != c.rows | c.extra {
             continue;
         }
         chosen.push(*p);
