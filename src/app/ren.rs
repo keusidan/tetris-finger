@@ -71,13 +71,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if result.clears == 0 {
         log.out("No line clear found");
     } else {
-        log.out(format!("Max REN = {ren_count} ({} line clears)", result.clears));
-        log.out(format!("Found solutions = {}{}", result.solutions.len(), if result.truncated { " (truncated)" } else { "" }));
+        log.out(format!("Found solutions = {} (Max {ren_count} Ren)", result.solutions.len()));
+        if result.truncated {
+            log.out("  (truncated by --max-solutions)");
+        }
     }
 
     let mut html = String::from("<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger ren</title></head><body>\n");
-    html.push_str(&format!("<h1>{ren_count} REN</h1>\n<p>{} solutions</p>\n<ul>\n", result.solutions.len()));
+    html.push_str(&format!("<h1>Ren Result</h1>\n<p>{} solutions</p>\n", result.solutions.len()));
+    // One section per REN count, most first (like solution-finder).
+    let mut current = usize::MAX;
     for s in &result.solutions {
+        let ren = s.ren();
+        if ren != current {
+            if current != usize::MAX {
+                html.push_str("</ul></section>\n");
+            }
+            html.push_str(&format!("<section><h2>{ren} Ren</h2><ul>\n"));
+            current = ren;
+        }
         let order = s
             .operations
             .iter()
@@ -88,7 +100,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let data = fumen::encode(&pages);
         html.push_str(&format!("<li><a href=\"{}\" target=\"_blank\">{order}</a></li>\n", fumen::url(&data)));
     }
-    html.push_str("</ul>\n</body></html>\n");
+    if current != usize::MAX {
+        html.push_str("</ul></section>\n");
+    }
+    html.push_str("</body></html>\n");
     let out = with_extension(opts.get("output-base").unwrap_or("output/ren.html"), "html");
     write_output(&out, &html)?;
     log.out(format!("  -> {}", out.display()));

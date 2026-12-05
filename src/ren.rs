@@ -3,7 +3,7 @@
 use crate::field::Columns;
 use crate::piece::{Piece, Placement};
 use crate::reach::Movement;
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 const NO_HOLD: u8 = 7;
 
@@ -30,104 +30,98 @@ impl RenSolution {
 }
 
 pub struct RenResult {
+    /// Most line clears in a row.
     pub clears: usize,
+    /// Every sequence that cannot go on (or reaches the last piece), most REN first.
     pub solutions: Vec<RenSolution>,
     pub truncated: bool,
 }
 
-/// A move: which piece is placed, where, and the resulting state.
-struct Move {
-    placement: Placement,
-    next_field: Columns,
-    next_index: usize,
+/// A state after some clears: the field, the held piece and how it was reached.
+struct Node {
+    field: Columns,
+    hold: u8,
+    history: Vec<Placement>,
+}
+
+/// Places `piece` everywhere it clears a line. Returns `true` when it clears nowhere.
+/// Like solution-finder, a state reached by several routes is kept once per depth (the first
+/// route), except on the last piece, where every clearing placement is a result.
+#[allow(clippy::too_many_arguments)]
+fn step(
+    request: &RenRequest,
+    node: &Node,
+    piece: Piece,
     next_hold: u8,
-}
-
-struct Search<'a> {
-    request: &'a RenRequest<'a>,
-    memo: FxHashMap<(Columns, u8, u8), u8>,
-}
-
-impl Search<'_> {
-    fn moves(&self, field: &Columns, index: usize, hold: u8) -> Vec<Move> {
-        let pieces = &self.request.pieces;
-        let mut out = Vec::new();
-        let Some(&current) = pieces.get(index) else {
-            // Sequence exhausted: the held piece can still be placed.
-            if hold != NO_HOLD && self.request.use_hold {
-                self.place(field, Piece::from_index(hold as usize), index, NO_HOLD, &mut out);
-            }
-            return out;
-        };
-        self.place(field, current, index + 1, hold, &mut out);
-        if self.request.use_hold {
-            if hold == NO_HOLD {
-                if let Some(&next) = pieces.get(index + 1) {
-                    self.place(field, next, index + 2, current as u8, &mut out);
-                }
-            } else if hold != current as u8 {
-                self.place(field, Piece::from_index(hold as usize), index + 1, current as u8, &mut out);
-            }
+    is_last: bool,
+    seen: &mut FxHashSet<(u8, Columns)>,
+    next: &mut Vec<Node>,
+    results: &mut Vec<Node>,
+) -> bool {
+    let mut terminated = true;
+    let height = node.field.height().max(1);
+    for placement in request.movement.locked_placements(&node.field, piece, height) {
+        let mut field = node.field;
+        field.put(&placement);
+        if field.clear_lines() == 0 {
+            continue;
         }
-        out
-    }
-
-    fn place(&self, field: &Columns, piece: Piece, next_index: usize, next_hold: u8, out: &mut Vec<Move>) {
-        let height = field.height().max(1);
-        for placement in self.request.movement.locked_placements(field, piece, height) {
-            let mut next = *field;
-            next.put(&placement);
-            if next.clear_lines() == 0 {
-                continue;
-            }
-            out.push(Move { placement, next_field: next, next_index, next_hold });
+        terminated = false;
+        let mut history = node.history.clone();
+        history.push(placement);
+        let child = Node { field, hold: next_hold, history };
+        if is_last {
+            results.push(child);
+        } else if seen.insert((next_hold, field)) {
+            next.push(child);
         }
     }
-
-    /// Most consecutive clears from this state.
-    fn best(&mut self, field: &Columns, index: usize, hold: u8) -> u8 {
-        let key = (*field, index as u8, hold);
-        if let Some(&v) = self.memo.get(&key) {
-            return v;
-        }
-        let mut best = 0;
-        for m in self.moves(field, index, hold) {
-            best = best.max(1 + self.best(&m.next_field, m.next_index, m.next_hold));
-        }
-        self.memo.insert(key, best);
-        best
-    }
-
-    fn collect(&mut self, field: &Columns, index: usize, hold: u8, path: &mut Vec<Placement>, out: &mut Vec<RenSolution>, truncated: &mut bool) {
-        let target = self.best(field, index, hold);
-        if target == 0 {
-            out.push(RenSolution { operations: path.clone() });
-            return;
-        }
-        for m in self.moves(field, index, hold) {
-            if out.len() >= self.request.max_solutions {
-                *truncated = true;
-                return;
-            }
-            if 1 + self.best(&m.next_field, m.next_index, m.next_hold) != target {
-                continue;
-            }
-            path.push(m.placement);
-            self.collect(&m.next_field, m.next_index, m.next_hold, path, out, truncated);
-            path.pop();
-        }
-    }
+    terminated
 }
 
 pub fn run(request: &RenRequest) -> RenResult {
-    let mut search = Search { request, memo: FxHashMap::default() };
-    let clears = search.best(&request.field, 0, NO_HOLD) as usize;
-    let mut solutions = Vec::new();
-    let mut truncated = false;
-    if clears > 0 {
-        search.collect(&request.field, 0, NO_HOLD, &mut Vec::new(), &mut solutions, &mut truncated);
+    let n = request.pieces.len();
+    if n == 0 {
+        return RenResult { clears: 0, solutions: Vec::new(), truncated: false };
     }
-    solutions.sort();
-    solutions.dedup();
+    let mut field = request.field;
+    field.clear_lines();
+    let first_hold = if request.use_hold { request.pieces[0] as u8 } else { NO_HOLD };
+    let mut level = vec![Node { field, hold: first_hold, history: Vec::new() }];
+    let mut results: Vec<Node> = Vec::new();
+    let depths = if request.use_hold { 1..=n } else { 0..=n - 1 };
+    for depth in depths {
+        let is_last = depth == n - 1 + usize::from(request.use_hold);
+        let mut next = Vec::new();
+        let mut seen = FxHashSet::default();
+        for node in &level {
+            let terminated = if !request.use_hold {
+                step(request, node, request.pieces[depth], NO_HOLD, is_last, &mut seen, &mut next, &mut results)
+            } else if depth < n {
+                let drawn = request.pieces[depth];
+                let hold = Piece::from_index(node.hold as usize);
+                let mut t = step(request, node, drawn, node.hold, is_last, &mut seen, &mut next, &mut results);
+                if drawn != hold {
+                    t &= step(request, node, hold, drawn as u8, is_last, &mut seen, &mut next, &mut results);
+                }
+                t
+            } else {
+                step(request, node, Piece::from_index(node.hold as usize), NO_HOLD, is_last, &mut seen, &mut next, &mut results)
+            };
+            if terminated {
+                results.push(Node { field: node.field, hold: node.hold, history: node.history.clone() });
+            }
+        }
+        level = next;
+    }
+    let mut solutions: Vec<RenSolution> = results
+        .into_iter()
+        .filter(|node| !node.history.is_empty())
+        .map(|node| RenSolution { operations: node.history })
+        .collect();
+    solutions.sort_by_key(|s| std::cmp::Reverse(s.operations.len()));
+    let clears = solutions.first().map_or(0, |s| s.operations.len());
+    let truncated = solutions.len() > request.max_solutions;
+    solutions.truncate(request.max_solutions);
     RenResult { clears, solutions, truncated }
 }
