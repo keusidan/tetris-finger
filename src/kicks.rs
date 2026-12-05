@@ -33,6 +33,8 @@ impl Direction {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KickList {
     len: u8,
+    /// Bit `i` set: test `i` is a "privilege spin" (`@` in kick files); shown by `verify kicks`.
+    privilege: u16,
     offsets: [(i8, i8); MAX_KICKS],
 }
 
@@ -45,6 +47,16 @@ impl KickList {
         list.offsets[..offsets.len()].copy_from_slice(offsets);
         list.len = offsets.len() as u8;
         Ok(list)
+    }
+
+    /// Mark the tests whose bit is set in `mask` as privilege spins.
+    pub fn with_privilege(mut self, mask: u16) -> KickList {
+        self.privilege = mask;
+        self
+    }
+
+    pub fn is_privilege(&self, test: usize) -> bool {
+        test < 16 && self.privilege & (1 << test) != 0
     }
 
     #[inline]
@@ -80,6 +92,10 @@ impl RotationSystem {
         self.table[piece.index()][from.index()][direction as usize].as_slice()
     }
 
+    pub fn kick_list(&self, piece: Piece, from: Rotation, direction: Direction) -> &KickList {
+        &self.table[piece.index()][from.index()][direction as usize]
+    }
+
     pub fn supports_180(&self) -> bool {
         self.table.iter().flatten().any(|d| !d[Direction::Flip as usize].is_empty())
     }
@@ -111,11 +127,14 @@ impl RotationSystem {
             [(0, 0), (-1, 0), (-1, -1), (0, 2), (-1, 2)],
         ];
 
-        fn derive(offsets: &[&[(i8, i8)]; 4], from: Rotation, to: Rotation) -> KickList {
+        fn derive(piece: Piece, offsets: &[&[(i8, i8)]; 4], from: Rotation, to: Rotation) -> KickList {
             let a = offsets[from.index()];
             let b = offsets[to.index()];
             let kicks: Vec<(i8, i8)> = a.iter().zip(b).map(|(&(ax, ay), &(bx, by))| (ax - bx, ay - by)).collect();
-            KickList::new(&kicks).expect("SRS kick lists are short")
+            let list = KickList::new(&kicks).expect("SRS kick lists are short");
+            // As in solution-finder, the last test of a T rotation into a vertical orientation
+            // (the TST kick) counts as a regular T-spin.
+            if piece == Piece::T && matches!(to, Rotation::Right | Rotation::Left) { list.with_privilege(1 << 4) } else { list }
         }
 
         let mut table = [[[KickList::default(); 3]; 4]; 7];
@@ -128,7 +147,7 @@ impl RotationSystem {
             for from in Rotation::ALL {
                 for direction in [Direction::Cw, Direction::Ccw] {
                     table[piece.index()][from.index()][direction as usize] =
-                        derive(&offsets, from, direction.apply(from));
+                        derive(piece, &offsets, from, direction.apply(from));
                 }
             }
         }
@@ -183,10 +202,14 @@ impl RotationSystem {
 
         fn parse_list(key: &str, value: &str) -> Result<KickList, String> {
             let mut kicks = Vec::new();
+            let mut privilege = 0u16;
             let mut rest = value.trim();
             while !rest.is_empty() {
                 let open = rest.strip_prefix('(').ok_or_else(|| format!("kicks {key}: expected '('"))?;
                 let close = open.find(')').ok_or_else(|| format!("kicks {key}: expected ')'"))?;
+                if open[..close].contains('@') && kicks.len() < 16 {
+                    privilege |= 1 << kicks.len();
+                }
                 let body = open[..close].replace(['@', ' ', '+'], "");
                 let (x, y) = body.split_once(',').ok_or_else(|| format!("kicks {key}: expected 'x,y'"))?;
                 let x: i8 = x.parse().map_err(|_| format!("kicks {key}: bad number '{x}'"))?;
@@ -194,7 +217,7 @@ impl RotationSystem {
                 kicks.push((x, y));
                 rest = open[close + 1..].trim_start();
             }
-            KickList::new(&kicks).map_err(|e| format!("kicks {key}: {e}"))
+            KickList::new(&kicks).map(|l| l.with_privilege(privilege)).map_err(|e| format!("kicks {key}: {e}"))
         }
 
         let mut table = [[[KickList::default(); 3]; 4]; 7];

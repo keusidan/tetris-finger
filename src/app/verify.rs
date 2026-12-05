@@ -2,7 +2,7 @@
 //!
 //! Each fumen has the piece's start page, then one page per test position of every rotation
 //! direction (right, left, 180) with the starting piece drawn in gray. Unlike solution-finder the
-//! privilege-spin mark (` @`) is not printed: tetris-finger's kick tables do not carry that flag.
+//! privilege-spin mark (` @`) follows the kick table.
 
 use super::common::*;
 use tetris_finger::colorfield::{ColorField, GRAY};
@@ -64,24 +64,30 @@ fn kicks(args: &[String]) -> Result<(), String> {
                 x,
                 y,
             };
-            let mut pages = vec![page(
+            let mut first = page(
                 Some(op(from, cx, cy)),
                 format!("from {}-{}", piece.name(), rotation_name(from)),
-            )];
+            );
+            first.lock = true;
+            let mut pages = vec![first];
             for (direction, name) in [
                 (Direction::Cw, "right"),
                 (Direction::Ccw, "left"),
                 (Direction::Flip, "180"),
             ] {
                 if direction == Direction::Flip && !system.supports_180() {
-                    pages.push(page(None, "180 is not supported".to_owned()));
+                    let mut p = page(None, "180 is not supported".to_owned());
+                    p.lock = true;
+                    pages.push(p);
                     continue;
                 }
                 let to = direction.apply(from);
-                for (index, &(kx, ky)) in system.kicks(piece, from, direction).iter().enumerate() {
+                let list = system.kick_list(piece, from, direction);
+                for (index, &(kx, ky)) in list.as_slice().iter().enumerate() {
+                    let mark = if list.is_privilege(index) { " @" } else { "" };
                     pages.push(page(
                         Some(op(to, cx + kx, cy + ky)),
-                        format!("to {name}: test {}", index + 1),
+                        format!("to {name}: test {}{mark}", index + 1),
                     ));
                 }
             }

@@ -77,9 +77,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("2") => 2,
         Some(other) => return Err(format!("--max-layer {other} is not supported (1 or 2)")),
     };
-    // `-so yes/no` only changes how hold-extended sequences are counted in solution-finder;
-    // here both use the sequences of the given length, so it is accepted and has no effect.
-    opts.yes_no("specified-only", false)?;
+    // `-so yes` (solution-finder's default) selects the minimal set over the given sequences.
+    // `-so no` (sequences widened by hold reordering) is not implemented.
+    if !opts.yes_no("specified-only", true)? {
+        return Err("--specified-only no is not supported (only yes, the default)".to_owned());
+    }
 
     let mut log = Log::new(&opts);
     let loaded = load_field(&mut opts, SPEC, true)?;

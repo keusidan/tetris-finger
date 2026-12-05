@@ -362,7 +362,8 @@ fn incidental(s: &Search, t: &Placement, cleared: u16, fill_rows: u16, set: &[u3
 fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, out: &mut Vec<SpinSolution>) {
     let mut found = Vec::new();
     classify_inner(s, builder, t, rows, extra, set, avail, &mut found);
-    out.extend(found.into_iter().filter(|sol| all_necessary(s, sol, rows)));
+    // solution-finder applies the necessity filter only together with the roof search.
+    out.extend(found.into_iter().filter(|sol| !s.req.search_roof || all_necessary(s, sol, rows)));
 }
 
 /// Every piece that does not take part in the T's line clear must be needed: for the

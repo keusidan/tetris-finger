@@ -86,19 +86,21 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
 
 ### 実装していないもの・違い
 
-* `path --format html`、`util fig`（画像出力）、`verify` は `verify kicks` のみ
-* `path --max-layer 2`（minimal）は、`-so` の yes / no を区別しません（どちらも指定したミノ順の長さで集計）。
-  `--reserved yes` は探索後に絞り込みます。どちらも solution-finder の実出力との照合はしていません
-  （`--max-layer 2` は「全解が組めるミノ順の和集合 = `percent` の成功数」を fixture で確認）
-* `cover -sb`（初期 B2B）と `-P yes`（優先度）は、solution-finder のソースとドキュメントの例に合わせた実装です。
-  実出力との照合はしていません
-* `verify kicks` は特権スピンの印（` @`）を出しません（キック表がその情報を持たないため）
-* `setup` の `--exclude` は solution-finder のソースに合わせました（`free` マスは元の座標のまま引く、
-  `strict-holes` は下・横だけに進む塗りつぶし）。以前に件数が異なった 1 ケース（20 / 14）が
-  これで解消したかは、solution-finder を実行できていないため未確認です
-* `ren` は最大 REN 数は一致しますが、列挙する解の選び方が異なります
-* `spin` はフィールド高さの上限付近の到達判定などで、まれに数件の差があります
-  （1107 件のケースで 3 件不足・5 件多い）。また、途中のライン消去で分かれるミノ（separable）は足場・屋根に使いません
+* 未実装: `path --format html`、`util fig`（画像出力。実装しない方針）、`verify` は `verify kicks` のみ
+* **`path -L`（出力レイヤー）は速度優先で省略しています。** solution-finder の既定は minimal も出力しますが、
+  この実装の既定は unique のみです（`--max-layer 2` を明示したときだけ `*_minimal.txt` を出力）。
+  `--max-layer 2` の既定（`-so yes`）は solution-finder と 5 fixture で一致を確認。
+  `-so no`（ホールド展開したミノ順での集計）は未実装で、指定するとエラーにします
+* `path --reserved yes` は solution-finder と 6 ケースで一致を確認
+* `cover -sb`（初期 B2B）・`-P yes`（優先度）は solution-finder と 14 ケースで一致を確認
+* `verify kicks` は solution-finder の出力（特権スピンの印 ` @`、ロック指定を含む）と 56 テト譜で同一にデコードされることを確認
+* `setup` は `--n-pieces` の補助ミノ（余白だけに置くミノ）の規則と `--exclude`（`free` は元座標、`strict-holes` は
+  下・横だけの塗りつぶし）を solution-finder のソースに合わせ、11 ケースで一致を確認（以前の 20 / 14 の差は解消）
+* `ren` は最大 REN 数は一致しますが、列挙する解の選び方が異なります（未調査）
+* `spin`: `-r no`（屋根なし）は solution-finder と 3 つの V 字フィールドで完全一致を確認（必要性の確認は屋根探索ありのときだけ行います）。
+  屋根探索あり（既定）では差が残ります（確認例: 4 段の V 字 `[3,3,2,1,0,0,1,2,3,3]` で `-mr 1` は
+  Java 788 / Rust 792（Rust のみ 4 件）、`-mr` 指定なしは Java 850 / Rust 856）。原因は未特定です。
+  また、途中のライン消去で分かれるミノ（separable）は足場・屋根に使いません
 
 ## しくみ
 

@@ -210,6 +210,13 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
             enumerator.search(*used, *counter, &mut chosen, &mut |set| {
                 candidates += 1;
                 let set_pieces: Vec<&PackPiece> = set.iter().map(|&i| &pieces[i as usize]).collect();
+                // Margin-only pieces are only filler for `--n-pieces` / pattern length. The pieces that
+                // cover the fill cells must be buildable on their own; a margin piece that is needed as
+                // a scaffold does not make a solution (solution-finder's documented behavior).
+                let base: Vec<&PackPiece> = set_pieces.iter().copied().filter(|p| p.mask & request.fill != 0).collect();
+                if base.len() < set_pieces.len() && stack_order(builder, &ctx, &base).is_none() {
+                    return;
+                }
                 let order: Option<Vec<u8>> = if request.combination {
                     stack_order(builder, &ctx, &set_pieces)
                 } else {
