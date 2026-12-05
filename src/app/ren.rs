@@ -1,0 +1,100 @@
+//! `ren` (alias `combo`): placements that keep the combo going the longest.
+
+use super::common::*;
+use tetris_finger::field::Columns;
+use tetris_finger::fumen;
+use tetris_finger::pattern::{SeqDfa, Sequences};
+use tetris_finger::ren::{self, RenRequest};
+
+pub const SPEC: Spec = &[
+    ("h", "help", Kind::Flag),
+    ("t", "tetfu", Kind::Value),
+    ("P", "page", Kind::Value),
+    ("fp", "field-path", Kind::Value),
+    ("p", "patterns", Kind::Value),
+    ("pp", "patterns-path", Kind::Value),
+    ("lp", "log-path", Kind::Value),
+    ("o", "output-base", Kind::Value),
+    ("H", "hold", Kind::Value),
+    ("K", "kicks", Kind::Value),
+    ("d", "drop", Kind::Value),
+    ("ms", "max-solutions", Kind::Value),
+];
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut opts = Opts::parse(SPEC, args)?;
+    if opts.has("help") {
+        print!("{}", help_text("ren", "placements that keep the combo going the longest", SPEC));
+        return Ok(());
+    }
+    let mut log = Log::new(&opts);
+    let loaded = load_field(&mut opts, SPEC, false)?;
+    let colors = loaded.field;
+    let patterns = load_patterns(&opts)?;
+    let sequences = Sequences::new(patterns, 64);
+    let dfa = SeqDfa::new(&sequences);
+    if dfa.count[0] != 1 {
+        return Err("ren needs one fixed piece sequence (no '*' or '[]')".to_owned());
+    }
+    let pieces = dfa.sequence_at(0, 0);
+    if pieces.len() > 22 {
+        return Err("ren supports at most 22 pieces".to_owned());
+    }
+    let hold = use_hold(&opts)?;
+    let movement = load_movement(&opts)?;
+    let height = colors.used_height();
+    if height > 22 {
+        return Err("Field is too high (max 22 rows)".to_owned());
+    }
+    let field = Columns::from_color_field(&colors, height);
+
+    log.out("# Setup Field");
+    log.out(colors.to_text(height).trim_end());
+    log.out("");
+    log.out("# Initialize / User-defined");
+    log.out(format!("Using hold: {}", if hold { "use" } else { "avoid" }));
+    log.out(format!("Kicks: {}", movement.rotation_system().name()));
+    log.out(format!("Drop: {}", movement.drop_type().name()));
+    log.out(format!("Searching pieces: {}", pieces.iter().map(|p| p.name()).collect::<String>()));
+    log.out("");
+
+    let start = std::time::Instant::now();
+    let max_solutions = opts.int("max-solutions")?.unwrap_or(100_000).max(1) as usize;
+    let request = RenRequest { field, pieces, use_hold: hold, movement: &movement, max_solutions };
+    let result = ren::run(&request);
+
+    log.out("# Search");
+    log.out(format!("  -> time = {} ms", start.elapsed().as_millis()));
+    log.out("");
+    log.out("# Output");
+    let ren_count = result.clears.saturating_sub(1);
+    if result.clears == 0 {
+        log.out("No line clear found");
+    } else {
+        log.out(format!("Max REN = {ren_count} ({} line clears)", result.clears));
+        log.out(format!("Found solutions = {}{}", result.solutions.len(), if result.truncated { " (truncated)" } else { "" }));
+    }
+
+    let mut html = String::from("<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger ren</title></head><body>\n");
+    html.push_str(&format!("<h1>{ren_count} REN</h1>\n<p>{} solutions</p>\n<ul>\n", result.solutions.len()));
+    for s in &result.solutions {
+        let order = s
+            .operations
+            .iter()
+            .map(|p| format!("{}-{}", p.piece.name(), p.rotation.long_name()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pages = fumen::pages_from_ops(&colors, &s.operations, "");
+        let data = fumen::encode(&pages);
+        html.push_str(&format!("<li><a href=\"{}\" target=\"_blank\">{order}</a></li>\n", fumen::url(&data)));
+    }
+    html.push_str("</ul>\n</body></html>\n");
+    let out = with_extension(opts.get("output-base").unwrap_or("output/ren.html"), "html");
+    write_output(&out, &html)?;
+    log.out(format!("  -> {}", out.display()));
+    log.out("");
+    log.out("# Finalize");
+    log.out("done");
+    log.save();
+    Ok(())
+}

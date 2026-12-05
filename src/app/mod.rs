@@ -3,6 +3,8 @@
 pub mod common;
 pub mod path;
 pub mod percent;
+pub mod ren;
+pub mod util;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -16,6 +18,8 @@ USAGE:
 COMMANDS:
     path      List every perfect clear buildable from the patterns
     percent   Perfect clear success rate over all sequences
+    ren       Placements that keep the combo (REN) going the longest
+    util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
     help      Show this help (use `<command> --help` for options)
 "
     )
@@ -25,6 +29,8 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("path") => path::run(&args[1..]),
         Some("percent") => percent::run(&args[1..]),
+        Some("ren" | "combo") => ren::run(&args[1..]),
+        Some("util") => util::run(&args[1..]),
         Some("-v" | "--version" | "version") => {
             println!("tetris-finger {VERSION}");
             Ok(())

@@ -120,6 +120,25 @@ impl Rotation {
     }
 
     /// Compass letter used in kick definition files (N, E, S, W).
+    pub const fn long_name(self) -> &'static str {
+        match self {
+            Rotation::Spawn => "Spawn",
+            Rotation::Right => "Right",
+            Rotation::Reverse => "Reverse",
+            Rotation::Left => "Left",
+        }
+    }
+
+    pub fn from_long_name(s: &str) -> Option<Rotation> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "spawn" | "0" => Rotation::Spawn,
+            "right" | "r" => Rotation::Right,
+            "reverse" | "2" => Rotation::Reverse,
+            "left" | "l" => Rotation::Left,
+            _ => return None,
+        })
+    }
+
     pub const fn compass(self) -> char {
         match self {
             Rotation::Spawn => 'N',

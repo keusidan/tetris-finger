@@ -19,6 +19,8 @@ pub enum DropType {
     Softdrop,
     /// Soft drop with 180 rotations as well (requires kicks with 180 definitions).
     Softdrop180,
+    /// T: soft drop; other pieces: hard drop.
+    TSoftdrop,
 }
 
 impl DropType {
@@ -27,7 +29,8 @@ impl DropType {
             "hard" | "harddrop" => Ok(DropType::Harddrop),
             "soft" | "softdrop" => Ok(DropType::Softdrop),
             "180" | "soft180" | "softdrop180" => Ok(DropType::Softdrop180),
-            other => Err(format!("Unsupported drop type: {other} (supported: harddrop, softdrop, softdrop180)")),
+            "t-softdrop" | "tsoftdrop" | "t-soft" => Ok(DropType::TSoftdrop),
+            other => Err(format!("Unsupported drop type: {other} (supported: harddrop, softdrop, softdrop180, t-softdrop)")),
         }
     }
 
@@ -36,6 +39,7 @@ impl DropType {
             DropType::Harddrop => "harddrop",
             DropType::Softdrop => "softdrop",
             DropType::Softdrop180 => "softdrop180",
+            DropType::TSoftdrop => "t-softdrop",
         }
     }
 }
@@ -88,6 +92,16 @@ impl Movement {
         self.drop
     }
 
+    /// Hard drop only for this piece?
+    #[inline]
+    pub fn hard_only(&self, piece: Piece) -> bool {
+        match self.drop {
+            DropType::Harddrop => true,
+            DropType::TSoftdrop => piece != Piece::T,
+            _ => false,
+        }
+    }
+
     pub fn rotation_system(&self) -> &RotationSystem {
         &self.system
     }
@@ -127,8 +141,52 @@ impl Movement {
         g
     }
 
+    /// Positions reachable by a straight drop from above `height`.
+    pub fn harddrop_map(cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        let mut reach = ReachMap::default();
+        for rotation in Rotation::ALL {
+            let r = rotation.index();
+            let free = Self::free_map(cols, piece, rotation);
+            let lowest = (height as i32 - shape(piece, rotation).min_y as i32).clamp(0, 31);
+            let seed = !((1u32 << lowest) - 1);
+            for x in 0..WIDTH {
+                reach.pos[r][x] = Self::fill_down(free[x] & seed, free[x]);
+            }
+        }
+        reach
+    }
+
+    /// Every position where the piece can lock (on ground and reachable), one per set of
+    /// blocks (canonical rotation). `height` is the top of the stack (or higher).
+    pub fn locked_placements(&self, cols: &Columns, piece: Piece, height: usize) -> Vec<Placement> {
+        let map = if self.hard_only(piece) { Self::harddrop_map(cols, piece, height) } else { self.reach_map(cols, piece, height) };
+        let mut out = Vec::new();
+        let canon = piece.canonical_rotations();
+        for rotation in Rotation::ALL {
+            let r = rotation.index();
+            let free = Self::free_map(cols, piece, rotation);
+            for x in 0..WIDTH {
+                // Grounded: fits at y but not at y - 1.
+                let mut bits = map.pos[r][x] & !(free[x] << 1);
+                while bits != 0 {
+                    let y = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let p = Placement { piece, rotation, x: x as i8, y: y as i8 };
+                    let c = if canon.contains(&rotation) { p } else { p.canonical() };
+                    out.push(c);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// All positions reachable from above `height` (the clear line) on this field.
     pub fn reach_map(&self, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        if self.hard_only(piece) {
+            return Self::harddrop_map(cols, piece, height);
+        }
         let height = height as i32;
         // Track positions up to `band_top`; anything higher is in empty sky and reachable anyway.
         let band_top = height + 2 + self.max_kick_y;
@@ -238,7 +296,7 @@ impl Movement {
         if Self::harddrop_reachable(cols, placement) {
             return true;
         }
-        if self.drop == DropType::Harddrop {
+        if self.hard_only(placement.piece) {
             return false;
         }
         let map = map.get_or_insert_with(|| self.reach_map(cols, placement.piece, height));

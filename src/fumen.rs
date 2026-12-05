@@ -434,6 +434,39 @@ pub fn encode(pages: &[Page]) -> String {
     out
 }
 
+/// One page per operation, each piece locked in turn (lines clear between pages).
+/// `ops` use coordinates of the field at the time each piece is placed.
+pub fn pages_from_ops(initial: &ColorField, ops: &[Placement], comment: &str) -> Vec<Page> {
+    let mut field = initial.clone();
+    field.rows.resize(FUMEN_HEIGHT, [EMPTY; WIDTH]);
+    let mut pages = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let mut page = Page::new(field.clone());
+        page.op = Some(PageOp { piece: op.piece, rotation: op.rotation, x: op.x, y: op.y });
+        if i == 0 {
+            page.comment = comment.to_owned();
+        }
+        pages.push(page);
+        field.put(op, piece_color(op.piece));
+        field.clear_lines();
+    }
+    if pages.is_empty() {
+        let mut page = Page::new(field);
+        page.comment = comment.to_owned();
+        pages.push(page);
+    }
+    pages
+}
+
+/// A single page showing `field` (no piece operation).
+pub fn single_page(field: &ColorField, comment: &str) -> String {
+    let mut f = field.clone();
+    f.rows.resize(FUMEN_HEIGHT, [EMPTY; WIDTH]);
+    let mut page = Page::new(f);
+    page.comment = comment.to_owned();
+    encode(&[page])
+}
+
 pub fn url(data: &str) -> String {
     format!("http://fumen.zui.jp/?{data}")
 }

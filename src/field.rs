@@ -58,6 +58,59 @@ impl Columns {
         Columns(cols)
     }
 
+    /// Rows (bit `y`) that are full.
+    #[inline]
+    pub fn full_rows(&self) -> u32 {
+        self.0.iter().fold(u32::MAX, |acc, &c| acc & c)
+    }
+
+    /// Remove full rows; returns the number removed.
+    pub fn clear_lines(&mut self) -> u32 {
+        let full = self.full_rows();
+        if full == 0 {
+            return 0;
+        }
+        for col in &mut self.0 {
+            let mut out = 0u32;
+            let mut k = 0;
+            for y in 0..32 {
+                if full & (1 << y) == 0 {
+                    out |= ((*col >> y) & 1) << k;
+                    k += 1;
+                }
+            }
+            *col = out;
+        }
+        full.count_ones()
+    }
+
+    /// Highest filled row + 1.
+    pub fn height(&self) -> usize {
+        self.0.iter().map(|&c| 32 - c.leading_zeros() as usize).max().unwrap_or(0)
+    }
+
+    pub fn put(&mut self, placement: &crate::piece::Placement) {
+        for (x, y) in placement.cells() {
+            self.0[x as usize] |= 1 << y;
+        }
+    }
+
+    pub fn fits(&self, placement: &crate::piece::Placement) -> bool {
+        placement.cells().iter().all(|&(x, y)| (0..WIDTH as i8).contains(&x) && (0..32).contains(&y) && !self.is_filled(x as i32, y as i32))
+    }
+
+    pub fn from_color_field(field: &crate::colorfield::ColorField, height: usize) -> Columns {
+        let mut cols = [0u32; WIDTH];
+        for y in 0..height.min(field.height()).min(32) {
+            for (x, col) in cols.iter_mut().enumerate() {
+                if field.get(x, y) != crate::colorfield::EMPTY {
+                    *col |= 1 << y;
+                }
+            }
+        }
+        Columns(cols)
+    }
+
     #[inline]
     pub fn is_filled(&self, x: i32, y: i32) -> bool {
         if !(0..WIDTH as i32).contains(&x) || y < 0 {
