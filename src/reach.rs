@@ -187,9 +187,19 @@ impl Movement {
     /// Every position where the piece can lock (on ground and reachable), one per set of
     /// blocks (canonical rotation). `height` is the top of the stack (or higher).
     pub fn locked_placements(&self, cols: &Columns, piece: Piece, height: usize) -> Vec<Placement> {
+        let canon = piece.canonical_rotations();
+        let mut out: Vec<Placement> =
+            self.locked_raw(cols, piece, height).into_iter().map(|p| if canon.contains(&p.rotation) { p } else { p.canonical() }).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The locking positions as found per rotation (before equal block sets are merged), in the
+    /// order rotation, x, y (lowest first).
+    pub fn locked_raw(&self, cols: &Columns, piece: Piece, height: usize) -> Vec<Placement> {
         let map = if self.hard_only(piece) { Self::harddrop_map(cols, piece, height) } else { self.reach_map(cols, piece, height) };
         let mut out = Vec::new();
-        let canon = piece.canonical_rotations();
         for rotation in Rotation::ALL {
             let r = rotation.index();
             let free = Self::free_map(cols, piece, rotation);
@@ -199,14 +209,10 @@ impl Movement {
                 while bits != 0 {
                     let y = bits.trailing_zeros();
                     bits &= bits - 1;
-                    let p = Placement { piece, rotation, x: x as i8, y: y as i8 };
-                    let c = if canon.contains(&rotation) { p } else { p.canonical() };
-                    out.push(c);
+                    out.push(Placement { piece, rotation, x: x as i8, y: y as i8 });
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
         out
     }
 

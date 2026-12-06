@@ -44,6 +44,52 @@ struct Node {
     history: Vec<Placement>,
 }
 
+/// The placements in the order solution-finder visits them: it collects them in a `HashSet` keyed by
+/// `(24 * x + y) * 4 + rotation` (iteration goes by bucket, then by insertion), and the route that
+/// reaches a state first is the one it keeps.
+fn java_order(movement: &Movement, field: &Columns, piece: Piece, height: usize) -> Vec<Placement> {
+    let canon = piece.canonical_rotations();
+    let mut raw = movement.locked_raw(field, piece, height);
+    // Inserted per rotation, x ascending, y from the top.
+    raw.sort_by_key(|p| (p.rotation.index(), p.x, std::cmp::Reverse(p.y)));
+    let mut seen = FxHashSet::default();
+    let mut ranked: Vec<Placement> = Vec::new();
+    for p in raw {
+        let c = if canon.contains(&p.rotation) { p } else { p.canonical() };
+        if seen.insert(c) {
+            ranked.push(c);
+        }
+    }
+    if movement.hard_only(piece) {
+        // The hard-drop candidate walks the distinct rotations, then x.
+        ranked.sort_by_key(|p| (p.rotation.index(), p.x));
+    }
+    let mut capacity = 16usize;
+    while ranked.len() * 4 > capacity * 3 {
+        capacity *= 2;
+    }
+    let bucket = |p: &Placement| {
+        let h = ((24 * p.x as i32 + p.y as i32) * 4 + p.rotation.index() as i32) as u32;
+        ((h ^ (h >> 16)) as usize) & (capacity - 1)
+    };
+    ranked.sort_by_key(bucket); // stable: insertion order within a bucket
+    ranked
+}
+
+/// Order in which solution-finder takes states of one depth: held piece (none last), then the
+/// field compared as 60-bit boards of 6 rows, lowest board first.
+fn state_key(node: &Node) -> (u8, [u64; 4]) {
+    let mut boards = [0u64; 4];
+    for (x, col) in node.field.0.iter().enumerate() {
+        for y in 0..24 {
+            if col >> y & 1 != 0 {
+                boards[y / 6] |= 1 << (x + 10 * (y % 6));
+            }
+        }
+    }
+    (node.hold, boards)
+}
+
 /// Places `piece` everywhere it clears a line. Returns `true` when it clears nowhere.
 /// Like solution-finder, a state reached by several routes is kept once per depth (the first
 /// route), except on the last piece, where every clearing placement is a result.
@@ -60,7 +106,7 @@ fn step(
 ) -> bool {
     let mut terminated = true;
     let height = node.field.height().max(1);
-    for placement in request.movement.locked_placements(&node.field, piece, height) {
+    for placement in java_order(request.movement, &node.field, piece, height) {
         let mut field = node.field;
         field.put(&placement);
         if field.clear_lines() == 0 {
@@ -94,6 +140,7 @@ pub fn run(request: &RenRequest) -> RenResult {
         let is_last = depth == n - 1 + usize::from(request.use_hold);
         let mut next = Vec::new();
         let mut seen = FxHashSet::default();
+        level.sort_by_key(state_key);
         for node in &level {
             let terminated = if !request.use_hold {
                 step(request, node, request.pieces[depth], NO_HOLD, is_last, &mut seen, &mut next, &mut results)
