@@ -874,11 +874,12 @@ fn roof_dfs(
     }
 }
 
-/// Empty cells under the top block of each column after the T-spin clears `rows`.
+/// Holes after the T-spin clears `rows`, counted as the Java version does: empty cells that sit
+/// directly under a block (the field shifted down one row, minus the field itself).
 fn holes_after(grid: Grid, rows: u16, height: usize) -> u32 {
     let mut cols = Columns::from_grid(grid, height, rows);
     cols.clear_lines();
-    cols.0.iter().map(|&c| if c == 0 { 0 } else { (32 - c.leading_zeros()) - c.count_ones() }).sum()
+    cols.0.iter().map(|&c| ((c >> 1) & !c).count_ones()).sum()
 }
 
 #[cfg(test)]

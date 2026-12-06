@@ -4,7 +4,7 @@ use super::common::*;
 use tetris_finger::field::Columns;
 use tetris_finger::fumen;
 use tetris_finger::pattern::{SeqDfa, Sequences};
-use tetris_finger::ren::{self, RenRequest};
+use tetris_finger::ren::{self, RenRequest, RenSort};
 
 pub const SPEC: Spec = &[
     ("h", "help", Kind::Flag),
@@ -18,7 +18,8 @@ pub const SPEC: Spec = &[
     ("H", "hold", Kind::Value),
     ("K", "kicks", Kind::Value),
     ("d", "drop", Kind::Value),
-    ("ms", "max-solutions", Kind::Value),
+    ("rt", "routes", Kind::Value),
+    ("or", "order", Kind::Value),
 ];
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -55,12 +56,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out(format!("Using hold: {}", if hold { "use" } else { "avoid" }));
     log.out(format!("Kicks: {}", movement.rotation_system().name()));
     log.out(format!("Drop: {}", movement.drop_type().name()));
+    log.out(format!("Routes per state: {}", opts.get("routes").unwrap_or("1")));
     log.out(format!("Searching pieces: {}", pieces.iter().map(|p| p.name()).collect::<String>()));
     log.out("");
 
     let start = std::time::Instant::now();
-    let max_solutions = opts.int("max-solutions")?.unwrap_or(100_000).max(1) as usize;
-    let request = RenRequest { field, pieces, use_hold: hold, movement: &movement, max_solutions };
+    let routes = opts.count_or_all("routes", Some(1))?;
+    let order = match opts.get("order").unwrap_or("default").to_ascii_lowercase().as_str() {
+        "default" | "java" => RenSort::Default,
+        "sorted" => RenSort::Sorted,
+        other => return Err(format!("Unsupported order: {other} (default, sorted)")),
+    };
+    let request = RenRequest { field, pieces, use_hold: hold, movement: &movement, routes, order };
     let result = ren::run(&request);
 
     log.out("# Search");
@@ -72,9 +79,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         log.out("No line clear found");
     } else {
         log.out(format!("Found solutions = {} (Max {ren_count} Ren)", result.solutions.len()));
-        if result.truncated {
-            log.out("  (truncated by --max-solutions)");
-        }
     }
 
     let mut html = String::from("<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger ren</title></head><body>\n");

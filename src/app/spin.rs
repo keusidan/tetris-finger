@@ -6,7 +6,7 @@ use tetris_finger::field::{Grid, WIDTH};
 use tetris_finger::fumen::{self, Page};
 use tetris_finger::pattern::Sequences;
 use tetris_finger::piece::{Piece, Placement};
-use tetris_finger::reach::{DropType, Movement, TSpin};
+use tetris_finger::reach::{DropType, Movement, TSpin, TSpinName};
 use tetris_finger::spin::{self, Mark, Placed, SpinRequest, SpinSolution};
 
 pub const SPEC: Spec = &[
@@ -23,6 +23,8 @@ pub const SPEC: Spec = &[
     ("mr", "max-roof", Kind::Value),
     ("f", "filter", Kind::Value),
     ("s", "split", Kind::Value),
+    ("ms", "max-solutions", Kind::Value),
+    ("or", "order", Kind::Value),
     ("fo", "format", Kind::Value),
     ("K", "kicks", Kind::Value),
     ("fp", "field-path", Kind::Value),
@@ -90,6 +92,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let format = opts.get("format").unwrap_or("html").to_ascii_lowercase();
     let split = opts.yes_no("split", false)?;
+    let max_solutions = opts.count_or_all("max-solutions", None)?;
+    let order = opts.get("order").unwrap_or("default").to_ascii_lowercase();
+    if !matches!(order.as_str(), "default" | "priority" | "sorted") {
+        return Err(format!("Unsupported order: {order} (default, priority, sorted)"));
+    }
 
     let patterns = load_patterns(&opts)?;
     let longest = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
@@ -135,7 +142,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out("# Search");
     log.out(format!("  -> time = {} ms", start.elapsed().as_millis()));
     log.out("");
-    let solutions: Vec<&SpinSolution> = all.iter().filter(|s| keep(s.mark)).collect();
+    let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(label).collect::<Vec<_>>().join(" ");
+    let mut solutions: Vec<&SpinSolution> = all.iter().filter(|s| keep(s.mark)).collect();
+    // `default`: mark, lines (most first), pieces; `priority`: solution-finder's priority (not mini,
+    // fewer holes, lower T, fewer lines cleared besides the T's, fewer pieces); `sorted`: by piece names.
+    match order.as_str() {
+        "default" => {}
+        "priority" => solutions.sort_by_key(|s| {
+            (s.kind == TSpin::Mini) as u32 * 20 * 24 * 24 * 500
+                + s.holes * 20 * 24 * 24
+                + (s.cleared.count_ones() - s.lines) * 20 * 24
+                + s.t.y as u32 * 20
+                + s.piece_count() as u32
+        }),
+        _ => solutions.sort_by_cached_key(|s| pieces_label(s)),
+    }
+    let found = solutions.len();
+    if let Some(limit) = max_solutions {
+        solutions.truncate(limit);
+    }
 
     let link = |s: &SpinSolution| -> String {
         let ops = s.operations();
@@ -176,8 +201,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         fumen::url(&data)
     };
     let mini = |s: &SpinSolution| s.kind == TSpin::Mini;
-    let name = |s: &SpinSolution| if mini(s) { "Mini".to_owned() } else { s.name.name().to_owned() };
-    let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(label).collect::<Vec<_>>().join(" ");
+    // solution-finder's spin name: NEO whatever the kind, MINI for an unnamed mini.
+    let name = |s: &SpinSolution| match (s.kind, s.name) {
+        (_, TSpinName::Neo) => "NEO".to_owned(),
+        (TSpin::Mini, _) => "MINI".to_owned(),
+        (_, n) => n.name().to_owned(),
+    };
 
     let base_name = opts.get("output-base").unwrap_or("output/spin.html").to_owned();
     if format == "csv" {
@@ -207,15 +236,42 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger spin</title></head><body>\n",
         );
         html.push_str(&format!("<h1>Spin Result</h1><p>{} solutions</p>\n", solutions.len()));
-        // Group by spin kind, most lines first.
-        let mut groups: Vec<(String, Vec<&SpinSolution>)> = Vec::new();
+        // Sections like solution-finder: one per (lines, kind, name) with roofs, one per line count
+        // without; most priority first, i.e. lines, then regular unnamed > FIN > ISO > MINI > NEO.
+        let section = |s: &SpinSolution| -> (u32, u32, u32, u32) {
+            if !search_roof {
+                return (s.lines, 0, 0, 0);
+            }
+            let form = match (s.kind, s.name) {
+                (_, TSpinName::Neo) => 1,
+                (TSpin::Regular, TSpinName::Regular) => 5,
+                (TSpin::Regular, TSpinName::Fin) => 4,
+                (TSpin::Regular, TSpinName::Iso) => 3,
+                _ => 2,
+            };
+            // Ties: Mini before Regular, NoName > ISO > FIN > NEO.
+            let kind = (s.kind == TSpin::Mini) as u32;
+            let named = match s.name {
+                TSpinName::Regular => 3,
+                TSpinName::Iso => 2,
+                TSpinName::Fin => 1,
+                TSpinName::Neo => 0,
+            };
+            (s.lines * 10 + form, kind, named, s.lines)
+        };
+        let mut groups: Vec<((u32, u32, u32, u32), String, Vec<&SpinSolution>)> = Vec::new();
         for s in &solutions {
-            let key = format!("{} [{}]", kind_name(s), name(s));
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => v.push(s),
-                None => groups.push((key, vec![s])),
+            let key = section(s);
+            match groups.iter_mut().find(|(k, _, _)| *k == key) {
+                Some((_, _, v)) => v.push(s),
+                None => {
+                    let title = if search_roof { format!("{} [{}]", kind_name(s), name(s)) } else { kind_name(s).to_owned() };
+                    groups.push((key, title, vec![s]));
+                }
             }
         }
+        groups.sort_by_key(|g| std::cmp::Reverse(g.0));
+        let groups: Vec<(String, Vec<&SpinSolution>)> = groups.into_iter().map(|(_, t, v)| (t, v)).collect();
         for (key, group) in &groups {
             html.push_str(&format!("<section><h2>{key} ({})</h2><ul>\n", group.len()));
             for s in group {
@@ -237,6 +293,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     log.out("# Output");
     log.out(format!("Found solutions = {}", solutions.len()));
+    if solutions.len() < found {
+        log.out(format!("  (limited by --max-solutions: {} of {found})", solutions.len()));
+    }
     log.out("");
     log.out("# Finalize");
     log.out("done");

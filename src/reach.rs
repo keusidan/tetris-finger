@@ -323,13 +323,36 @@ impl Movement {
     /// can be a rotation (from a reachable position, using the first kick that fits).
     /// Both front corners filled, or the 1x2 kick, makes it a regular T-spin.
     pub fn tspin(&self, cols: &Columns, placement: &Placement, height: usize, map: &mut Option<ReachMap>) -> TSpin {
-        self.tspin_named(cols, placement, height, map).0
+        self.tspin_forms(cols, placement, height, map).into_iter().max().map_or(TSpin::None, |f| f.0)
     }
 
-    /// Like [`Movement::tspin`], also naming the best rotation into the slot
-    /// (regular over mini, then FIN / NEO / ISO over unnamed).
+    /// Like [`Movement::tspin`], also naming the form solution-finder's `spin` reports: the
+    /// first rotation into the slot with the highest priority (regular unnamed, FIN, ISO, mini
+    /// unnamed, NEO).
     pub fn tspin_named(&self, cols: &Columns, placement: &Placement, height: usize, map: &mut Option<ReachMap>) -> (TSpin, TSpinName) {
-        let none = (TSpin::None, TSpinName::Regular);
+        let priority = |(kind, name): (TSpin, TSpinName)| match (kind, name) {
+            (_, TSpinName::Neo) => 1,
+            (TSpin::Regular, TSpinName::Regular) => 5,
+            (TSpin::Regular, TSpinName::Fin) => 4,
+            (TSpin::Regular, TSpinName::Iso) => 3,
+            (TSpin::Mini, TSpinName::Regular) => 2,
+            _ => 0,
+        };
+        let mut best = (TSpin::None, TSpinName::Regular);
+        let mut best_priority = -1;
+        for form in self.tspin_forms(cols, placement, height, map) {
+            if priority(form) > best_priority {
+                best = form;
+                best_priority = priority(form);
+            }
+        }
+        best
+    }
+
+    /// Every way a rotation can put the T into the slot, in the order they are tried (each
+    /// direction, then each kick).
+    fn tspin_forms(&self, cols: &Columns, placement: &Placement, height: usize, map: &mut Option<ReachMap>) -> Vec<(TSpin, TSpinName)> {
+        let none = Vec::new();
         if placement.piece != Piece::T || self.hard_only(Piece::T) {
             return none;
         }
@@ -351,7 +374,7 @@ impl Movement {
         let fits = |px: i32, py: i32| {
             (0..WIDTH as i32).contains(&px) && (0..32).contains(&py) && target_free[px as usize] & (1 << py) != 0
         };
-        let mut best = none;
+        let mut forms = Vec::new();
         for &direction in &self.directions {
             let Some(from) = Rotation::ALL.into_iter().find(|&r| direction.apply(r) == placement.rotation) else {
                 continue;
@@ -379,12 +402,10 @@ impl Movement {
                 } else {
                     TSpinName::Regular
                 };
-                if (kind, name) > best {
-                    best = (kind, name);
-                }
+                forms.push((kind, name));
             }
         }
-        best
+        forms
     }
 
     /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?

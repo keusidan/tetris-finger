@@ -106,6 +106,19 @@ impl Opts {
         self.get(long).map(|v| v.trim().parse::<i64>().map_err(|_| format!("Invalid --{long}: {v}"))).transpose()
     }
 
+    /// A count option: a positive number, or `all` / `0` for no limit. `default` applies when the
+    /// option is absent.
+    pub fn count_or_all(&self, long: &str, default: Option<usize>) -> Result<Option<usize>, String> {
+        match self.get(long).map(|s| s.trim().to_ascii_lowercase()) {
+            None => Ok(default),
+            Some(v) if v == "all" || v == "0" => Ok(None),
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(format!("Invalid --{long}: {v} (a number, or 'all')")),
+            },
+        }
+    }
+
     pub fn yes_no(&self, long: &str, default: bool) -> Result<bool, String> {
         match self.get(long).map(|s| s.to_ascii_lowercase()) {
             None => Ok(default),

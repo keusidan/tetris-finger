@@ -3,17 +3,27 @@
 use crate::field::Columns;
 use crate::piece::{Piece, Placement};
 use crate::reach::Movement;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const NO_HOLD: u8 = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenSort {
+    /// solution-finder's visiting order (most REN first).
+    Default,
+    /// Most REN first, then the placements compared piece by piece.
+    Sorted,
+}
 
 pub struct RenRequest<'a> {
     pub field: Columns,
     pub pieces: Vec<Piece>,
     pub use_hold: bool,
     pub movement: &'a Movement,
-    /// Stop listing after this many solutions.
-    pub max_solutions: usize,
+    /// Routes kept per distinct state (held piece and field) at each depth; `Some(1)` is what
+    /// solution-finder does, `None` keeps every route.
+    pub routes: Option<usize>,
+    pub order: RenSort,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,7 +44,6 @@ pub struct RenResult {
     pub clears: usize,
     /// Every sequence that cannot go on (or reaches the last piece), most REN first.
     pub solutions: Vec<RenSolution>,
-    pub truncated: bool,
 }
 
 /// A state after some clears: the field, the held piece and how it was reached.
@@ -100,7 +109,7 @@ fn step(
     piece: Piece,
     next_hold: u8,
     is_last: bool,
-    seen: &mut FxHashSet<(u8, Columns)>,
+    seen: &mut FxHashMap<(u8, Columns), usize>,
     next: &mut Vec<Node>,
     results: &mut Vec<Node>,
 ) -> bool {
@@ -118,8 +127,12 @@ fn step(
         let child = Node { field, hold: next_hold, history };
         if is_last {
             results.push(child);
-        } else if seen.insert((next_hold, field)) {
-            next.push(child);
+        } else {
+            let kept = seen.entry((next_hold, field)).or_insert(0);
+            if request.routes.is_none_or(|limit| *kept < limit) {
+                *kept += 1;
+                next.push(child);
+            }
         }
     }
     terminated
@@ -128,7 +141,7 @@ fn step(
 pub fn run(request: &RenRequest) -> RenResult {
     let n = request.pieces.len();
     if n == 0 {
-        return RenResult { clears: 0, solutions: Vec::new(), truncated: false };
+        return RenResult { clears: 0, solutions: Vec::new() };
     }
     let mut field = request.field;
     field.clear_lines();
@@ -139,7 +152,7 @@ pub fn run(request: &RenRequest) -> RenResult {
     for depth in depths {
         let is_last = depth == n - 1 + usize::from(request.use_hold);
         let mut next = Vec::new();
-        let mut seen = FxHashSet::default();
+        let mut seen = FxHashMap::default();
         level.sort_by_key(state_key);
         for node in &level {
             let terminated = if !request.use_hold {
@@ -166,9 +179,10 @@ pub fn run(request: &RenRequest) -> RenResult {
         .filter(|node| !node.history.is_empty())
         .map(|node| RenSolution { operations: node.history })
         .collect();
-    solutions.sort_by_key(|s| std::cmp::Reverse(s.operations.len()));
-    let clears = solutions.first().map_or(0, |s| s.operations.len());
-    let truncated = solutions.len() > request.max_solutions;
-    solutions.truncate(request.max_solutions);
-    RenResult { clears, solutions, truncated }
+    match request.order {
+        RenSort::Default => solutions.sort_by_key(|s| std::cmp::Reverse(s.operations.len())),
+        RenSort::Sorted => solutions.sort_by(|a, b| b.operations.len().cmp(&a.operations.len()).then_with(|| a.operations.cmp(&b.operations))),
+    }
+    let clears = solutions.iter().map(|s| s.operations.len()).max().unwrap_or(0);
+    RenResult { clears, solutions }
 }
