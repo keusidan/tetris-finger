@@ -486,7 +486,7 @@ fn all_necessary(s: &Search, sol: &SpinSolution, rows: u16) -> bool {
             .iter()
             .filter(|&&(dx, dy)| cols.is_filled(t_now.x as i32 + dx, t_now.y as i32 + dy))
             .count();
-        corners < 3 || first_unsupported(field, &others, &sol.t).is_some() || t_spin(s.req.movement, &cols, &t_now, height).0 == TSpin::None
+        corners < 3 || first_unsupported(field, &others, &sol.t, height).is_some() || t_spin(s.req.movement, &cols, &t_now, height).0 == TSpin::None
     })
 }
 
@@ -515,10 +515,25 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
     };
     let unbuildable = || make(Mark::Unbuildable, &[], Vec::new(), Vec::new(), TSpin::None, TSpinName::Regular);
 
+    // solution-finder adds corner (wall) pieces after the scaffold stage, so a fill piece that
+    // only a split wall piece holds up can never be stacked: that wall piece needs a row the
+    // fill piece itself completes, and the scaffold stage refuses such a piece.
+    {
+        let row_cells = row_mask(rows | extra, height) & !field & !t_mask;
+        let (line, wall): (Vec<Placed>, Vec<Placed>) = fill.iter().partition(|p| mask_of(*p) & row_cells != 0);
+        for w in wall.iter().filter(|w| w.need() != 0) {
+            let others = fill.iter().filter(|p| *p != w).fold(field, |g, p| g | mask_of(p));
+            let hit = line.iter().any(|a| rows_of(mask_of(a), height) & w.need() != 0 && !is_supported(others & !mask_of(a), a, a.need()));
+            if hit {
+                return;
+            }
+        }
+    }
+
     // Scaffolds: extra pieces under floating pieces (fewest first).
     // A supported set that cannot be stacked is still listed (as unbuildable) when its T spins in.
     let mut base_broken = false;
-    let variants: Vec<(Vec<Placed>, Vec<Placed>)> = if all_supported(field, &fill, t) {
+    let variants: Vec<(Vec<Placed>, Vec<Placed>)> = if all_supported(field, &fill, t, height) {
         match build_order(s, builder, &fill) {
             Some(order) => vec![(Vec::new(), order)],
             None => {
@@ -619,26 +634,49 @@ fn visible(p: &Placement, height: usize, cleared: u16) -> Placement {
 
 /// Does every piece (and the T) rest on something: the floor, a block or another piece?
 /// (A necessary condition for stacking; full rows count as support.)
-fn all_supported(field: Grid, pieces: &[Placed], t: &Placement) -> bool {
-    first_unsupported(field, pieces, t).is_none()
+fn all_supported(field: Grid, pieces: &[Placed], t: &Placement, height: usize) -> bool {
+    first_unsupported(field, pieces, t, height).is_none()
 }
 
-/// The first piece (the T last) with no block under any of its cells; a piece split by cleared
+/// The first piece (the T last) that rests on nothing. Like solution-finder, a piece rests on
+/// the field alone, or on the other pieces once the rows that one piece completes by itself
+/// below it are gone (they clear at once and cannot hold anything); a piece split by cleared
 /// rows rests on the row below the gap.
-fn first_unsupported(field: Grid, pieces: &[Placed], t: &Placement) -> Option<Placed> {
-    // The T comes last, so only the T may rest on anything; the others cannot rest on the T.
-    let others = pieces.iter().fold(field, |g, p| g | mask_of(p));
-    let t_placed = Placed::from(*t);
-    pieces.iter().chain(std::iter::once(&t_placed)).copied().find(|p| {
+fn first_unsupported(field: Grid, pieces: &[Placed], t: &Placement, height: usize) -> Option<Placed> {
+    let all = pieces.iter().fold(field, |g, p| g | mask_of(p));
+    let t_rows = rows_of(mask_of(t), height);
+    // Rows completed by a single piece (the T's rows do not count).
+    let full = full_rows(all, height);
+    let one_piece = (0..height).filter(|&r| full & (1 << r) != 0 && t_rows & (1 << r) == 0).fold(0u16, |m, r| {
+        let touching = pieces.iter().filter(|p| rows_of(mask_of(*p), height) & (1 << r) != 0).count();
+        if touching == 1 { m | 1 << r } else { m }
+    });
+    let supported = |p: &Placed| {
         let own = mask_of(p);
-        let need = p.need();
-        !p.cells().iter().any(|&(x, y)| {
-            let mut below = y as i32 - 1;
-            while below >= 0 && need & (1 << below) != 0 {
-                below -= 1;
-            }
-            below < 0 || (others & !own) & bit(x as usize, below as usize) != 0
-        })
+        let using = rows_of(own, height);
+        if is_supported(field, p, p.need()) {
+            return true;
+        }
+        let below = ((1u16 << using.trailing_zeros()) - 1) & one_piece & !using;
+        is_supported(all & !own, p, p.need() | below)
+    };
+    if let Some(p) = pieces.iter().copied().find(|p| !supported(p)) {
+        return Some(p);
+    }
+    // The T comes last: it may rest on anything, the others cannot rest on it.
+    let t_placed = Placed::from(*t);
+    (!supported(&t_placed)).then_some(t_placed)
+}
+
+/// Is some cell of `p` right above a block of `blocks` (or the floor), not counting the rows
+/// in `skip` (they are gone)?
+fn is_supported(blocks: Grid, p: &Placed, skip: u16) -> bool {
+    p.cells().iter().any(|&(x, y)| {
+        let mut below = y as i32 - 1;
+        while below >= 0 && skip & (1 << below) != 0 {
+            below -= 1;
+        }
+        below < 0 || blocks & bit(x as usize, below as usize) != 0
     })
 }
 
@@ -692,7 +730,7 @@ fn search_scaffold(
         for chain in &level {
             let mut pieces = fill.to_vec();
             pieces.extend_from_slice(chain);
-            let Some(floating) = first_unsupported(field, &pieces, t) else {
+            let Some(floating) = first_unsupported(field, &pieces, t, height) else {
                 continue;
             };
             let mut left = remaining;
@@ -705,6 +743,7 @@ fn search_scaffold(
             let occupied = pieces.iter().fold(field | t_mask, |g, p| g | mask_of(p));
             let non_t = occupied & !t_mask;
             let own = mask_of(&floating);
+            let floating_rows = rows_of(own, height);
             let under = floating.cells().iter().filter(|c| c.1 > 0).fold(0, |g, &(x, y)| g | bit(x as usize, y as usize - 1)) & !own;
             let mut visited: FxHashSet<Placed> = FxHashSet::default();
             for (i, &m) in s.masks.iter().enumerate() {
@@ -712,7 +751,7 @@ fn search_scaffold(
                     continue;
                 }
                 let p = s.pieces[i];
-                if left.get(p.piece) == 0 || p.need() & !extra != 0 || !visited.insert(p) || full_rows(non_t | m, height) != extra || full_rows(non_t | m | t_mask, height) != rows | extra {
+                if left.get(p.piece) == 0 || p.need() & !extra != 0 || p.need() & floating_rows != 0 || !visited.insert(p) || full_rows(non_t | m, height) != extra || full_rows(non_t | m | t_mask, height) != rows | extra {
                     continue;
                 }
                 let mut keys = chain.clone();
@@ -731,7 +770,7 @@ fn search_scaffold(
                 next.push(p);
                 let mut all = fill.to_vec();
                 all.extend_from_slice(&next);
-                if first_unsupported(field, &all, t).is_none() {
+                if first_unsupported(field, &all, t, height).is_none() {
                     solutions.insert(keys.clone());
                     let order = build_order(s, builder, &all).unwrap_or_default();
                     found.push((keys, order));
