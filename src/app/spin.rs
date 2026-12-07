@@ -25,6 +25,7 @@ pub const SPEC: Spec = &[
     ("s", "split", Kind::Value),
     ("ms", "max-solutions", Kind::Value),
     ("or", "order", Kind::Value),
+    ("cj", "csv-java", Kind::Flag),
     ("fo", "format", Kind::Value),
     ("K", "kicks", Kind::Value),
     ("fp", "field-path", Kind::Value),
@@ -90,10 +91,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !matches!(filter.as_str(), "strict" | "ignore-t" | "none") {
         return Err(format!("Unsupported filter: {filter} (strict, ignore-t, none)"));
     }
-    let format = opts.get("format").unwrap_or("html").to_ascii_lowercase();
+    let csv_java = opts.has("csv-java");
+    let format = opts.get("format").unwrap_or(if csv_java { "csv" } else { "html" }).to_ascii_lowercase();
+    if csv_java && format != "csv" {
+        return Err(format!("--csv-java writes a CSV file, but --format is {format}"));
+    }
     let split = opts.yes_no("split", false)?;
     let max_solutions = opts.count_or_all("max-solutions", None)?;
-    let order = opts.get("order").unwrap_or("default").to_ascii_lowercase();
+    // `--csv-java` lists solutions by priority like solution-finder unless `--order` says otherwise.
+    let order = opts.get("order").unwrap_or(if csv_java { "priority" } else { "default" }).to_ascii_lowercase();
     if !matches!(order.as_str(), "default" | "priority" | "sorted") {
         return Err(format!("Unsupported order: {order} (default, priority, sorted)"));
     }
@@ -162,6 +168,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         solutions.truncate(limit);
     }
 
+    let used_pieces = |s: &SpinSolution| -> String { s.operations().iter().map(|p| p.piece.name()).collect() };
     let link = |s: &SpinSolution| -> String {
         let ops = s.operations();
         let mut base = field.clone();
@@ -200,6 +207,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         };
         fumen::url(&data)
     };
+    // `--csv-java`: one page with every piece drawn and the piece names as the comment.
+    let link_java = |s: &SpinSolution| -> String {
+        let mut f: ColorField = field.clone();
+        f.rows.resize(margin.max(f.height()), [EMPTY; WIDTH]);
+        for q in &s.operations() {
+            f.put_cells(&q.cells(), piece_color(q.piece));
+        }
+        let mut page = Page::new(f);
+        page.comment = used_pieces(s);
+        fumen::url(&fumen::encode(&[page]))
+    };
     let mini = |s: &SpinSolution| s.kind == TSpin::Mini;
     // solution-finder's spin name: NEO whatever the kind, MINI for an unnamed mini.
     let name = |s: &SpinSolution| match (s.kind, s.name) {
@@ -209,7 +227,38 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     let base_name = opts.get("output-base").unwrap_or("output/spin.html").to_owned();
-    if format == "csv" {
+    if csv_java {
+        // solution-finder's CSV: Japanese header, no roof column, T rotation as 0/L/2/R and the
+        // rows T needs cleared first (always 0 here: T is never split), no name for a plain Regular.
+        let mut text = String::from("テト譜,有効マーク,使用ミノ,使用ミノ数,T-Spinライン数,MINI,名前,トータルクリアライン数,hole,t-rotate,t-x,t-y,t-deleted-linekey\n");
+        for s in &solutions {
+            let rotate = match s.t.rotation {
+                tetris_finger::piece::Rotation::Spawn => "0",
+                tetris_finger::piece::Rotation::Right => "R",
+                tetris_finger::piece::Rotation::Reverse => "2",
+                tetris_finger::piece::Rotation::Left => "L",
+            };
+            let (mini_mark, spin_name) = if search_roof {
+                (if mini(s) { "O" } else { "X" }, if s.name == TSpinName::Regular && s.kind != TSpin::Mini { String::new() } else { name(s) })
+            } else {
+                ("X", String::new())
+            };
+            text.push_str(&format!(
+                "{},{},{},{},{},{mini_mark},{spin_name},{},{},{rotate},{},{},0\n",
+                link_java(s),
+                s.mark.symbol(),
+                used_pieces(s),
+                s.piece_count(),
+                s.lines,
+                s.cleared.count_ones(),
+                s.holes,
+                s.t.x,
+                s.t.y
+            ));
+        }
+        let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
+        write_output(&out, &text)?;
+    } else if format == "csv" {
         let mut text = String::from("fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n");
         for s in &solutions {
             let used: String = std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(|p| p.piece.name()).collect();
