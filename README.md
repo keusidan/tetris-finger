@@ -8,13 +8,14 @@
 | コマンド | 内容 | solution-finder との一致 |
 |---|---|---|
 | `path` | パターンから組めるパフェ手順をすべて列挙（テト譜出力。`-L 2` で minimal、`-r yes` で指定ミノの固定） | 解の集合が一致（fuzz テスト） |
-| `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン | 成功率・ツリーが一致 |
-| `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | ドキュメントの例 8 件中 7 件一致 |
-| `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致 |
+| `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン | 成功率・ツリー・失敗パターンの並びまで一致（8 ケース、`tests/compat`） |
+| `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | 8 ケースで解の集合・手順数が一致（`tests/compat`）。`-fo csv` の「使用ミノ」の並びだけ違う |
+| `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致。11 ケースは標準出力・表まで `tests/compat` で確認 |
 | `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
 | `ren` (`combo`) | REN が続く置き方 | REN 数ごとの手順まで一致 |
 | `lut` | 4 ライン PC の表の作成・確認 | （独自） |
-| `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | `util seq` は一致 |
+| `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | どちらも標準出力が**行単位で完全一致**（`tests/compat`、`util seq` は 20 ケース、`util fumen` は 9 ケース） |
+| `verify kicks` | キックのテスト用テト譜 | 標準出力が完全一致（`srs`・`nokick90/180`・`@ファイル`） |
 
 ## 使い方
 
@@ -86,11 +87,14 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
 
 ### 実装していないもの・違い
 
-* 未実装: `path --format html`、`util fig`（画像出力。実装しない方針）、`verify` は `verify kicks` のみ
+* 未実装: `util fig`（画像出力）、`verify` は `verify kicks` のみ。`path` は solution-finder の既定の出力形式（HTML）ではなくテト譜テキストが既定です（`-f html` で HTML、`-f link` でリンク）
 * **`path -L`（出力レイヤー）は速度優先で省略しています。** solution-finder の既定は minimal も出力しますが、
   この実装の既定は unique のみです（`--max-layer 2` を明示したときだけ `*_minimal.txt` を出力）。
   `--max-layer 2` の既定（`-so yes`）は solution-finder と 5 fixture で一致を確認。
-  `-so no`（ホールド展開したミノ順での集計）は未実装で、指定するとエラーにします
+  `-so no`（ホールド展開したミノ順での集計）は実装済みで、5 fixture で minimal の数・unique の割合が一致します。
+  `-f html` は solution-finder と同じ節（`NotDeletedLine` / `DeletedLine`）・ソート規則・割合で出力します（独自の書式）。
+  **差が残る点**: 同じ性能の解が複数あるとき minimal にどれが残るかは solution-finder の探索順に依存し、一致しない場合があります
+  （件数・割合は一致。例: `sequence_481` の単一解 minimal は「消えるライン」の分類が変わる）
 * `path --reserved yes` は solution-finder と 6 ケースで一致を確認
 * `cover -sb`（初期 B2B）・`-P yes`（優先度）は solution-finder と 14 ケースで一致を確認
 * `verify kicks` は solution-finder の出力（特権スピンの印 ` @`、ロック指定を含む）と 56 テト譜で同一にデコードされることを確認
@@ -137,6 +141,16 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
     コメントにミノ名）を出力し、並びは既定で優先度順です。**未完成**: ヘッダ・各列の値の分布（`-r no` を含む 4 ケース）は Java と一致しましたが、
     「使用ミノ」の並び（Java は T 先頭で発見順、こちらは T 末尾）が違うため、テト譜のコメントも一致しません。`c1`（`-c 1`）では名前の列も 1 件分布が違います。
     `t-deleted-linekey` は常に 0、`-s yes` との併用は未検証です
+* `percent`: solution-finder は失敗パターンを `HashSet<LongPieces>` の走査順で出すため、その順（ハッシュの上位ビットの折り畳み・
+  テーブルサイズ・挿入順）を再現しています（パターンの列挙が 600 万を超えるときは再現せず、従来の辞書順）。
+  ツリーの `*` 行（根の子が 2 つ以上のときだけ）、`-td` の上限（パターンのミノ数）、`-fc 0` / `-fc -1`、`nothing`、
+  ミノ数が多すぎるときの警告ブロックも合わせました。JVM のロケールが UTF-8 でないと `∟` は `?` で出ます（比較では同一視）
+* `util seq` は solution-finder の `CountReverse/ForwardOrderLookUp`・`limit`・方程式の解釈を移植し、列挙順（`PermutationIterable`）も
+  合わせました。差が残る点: `[...]`（括弧）の中の並びは Java が `HashSet<Piece>` の順（実行ごとに保証されない）のため、Rust はミノ名順です
+  （出力される**集合**は一致）。`util seq` のエラー時の終了コードは Java が 0、こちらは 1 です
+* `util fumen` は `?` の折り返し（Java は 47 文字ごと、末尾が区切りに当たるときも `?` を付ける）、コメントのエスケープ（空白を `%20` にしない）、
+  `filter` の高さの変換（ライン消去の鍵 `OperationTransform` の方式）とページごとのコメントを合わせ、出力が**1 文字単位で一致**します
+* `setup` の `-fo csv` の「使用ミノ」は solution-finder では探索の内部順（局所探索の発見順）のため、こちらは別の並びで出します（同じミノの集合）
 * `spin` の比較は solution-finder の出力をフィールドの形（テト譜をデコードした結果）で集合にして行っています。
   ミノの並び順や解の並びは比較していません。上記のほか、ランダムな地形・ミノ・オプション 22 ケース（`-c 1`・`-fb 1`・`-f none` を含む）でも一致しました。それ以外のフィールド・パターンは未検証です
 
@@ -198,6 +212,22 @@ L/J と縦 T は ±2、縦 I は ±4）を `pack.rs` の枝刈りに入れてい
 `path` の候補数は変わらなかったため、目に見える速度向上はありませんでした。
 
 ## 検証
+
+### solution-finder との互換テスト（`cargo test --release --test compat`）
+
+`tests/compat/<ケース>/` に solution-finder（Java）の**実際の出力**（`expected*`）とコマンドライン（`args`）を置き、
+`tests/compat.rs` が同じ引数でこの実装を実行して正規化したうえで比較します
+（解は集合として、節の見出しと件数、順序が仕様にあるものは順序まで）。ケースは `scripts/make_golden.py` で作り直せます:
+
+```bash
+SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py            # 全ケース
+SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py spin_ seq_ # 接頭辞で絞る
+```
+
+現在のケース: `spin`（CSV・`--csv-java`・HTML の節を 15 ケース）、`ren`（12）、`path`（HTML・unique/minimal を `-so yes/no` の 10 ケース）、
+`percent`（8）、`setup`（8）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`verify kicks`（5）。
+
+### 差分テスト（ランダム）
 
 `scripts/` に solution-finder（Java）との差分テストがあります。
 出力（solution-finder の CSV / tetris-finger のテト譜）を元座標のミノ配置の集合に戻して比較し、各手順が合法（重なりなし・接地・
