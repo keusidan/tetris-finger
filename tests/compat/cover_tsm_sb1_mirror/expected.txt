@@ -1,0 +1,29 @@
+# Output
+success:
+0.28 % [14/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGNmBxaBfoB6?oB0hBOsBTtB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGNmBxaBfoB6?oB0hBOsBTtB (mirror)
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhG9tBxaBimBT?hBftBOsBTtB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhG9tBxaBimBT?hBftBOsBTtB (mirror)
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGxaBimBTcBM?tBXoBNsBGtB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGxaBimBTcBM?tBXoBNsBGtB (mirror)
+14.44 % [728/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBS?tBXjB0hBOsB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBS?tBXjB0hBOsB (mirror)
+13.33 % [672/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBC?oB0hBOsBTtB
+3.33 % [168/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBC?oB0hBOsBTtB (mirror)
+17.78 % [896/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfB6?oBznB0hBOsB
+4.44 % [224/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfB6?oBznB0hBOsB (mirror)
+12.22 % [616/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfB+?oB3nB0mBisB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfB+?oB3nB0mBisB (mirror)
+4.44 % [224/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBU?nBfoB6oBmrB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBU?nBfoB6oBmrB (mirror)
+8.89 % [448/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBU?nBToBCoBmrB
+2.22 % [112/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBNmBxfBU?nBToBCoBmrB (mirror)
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtB9jBxaBM?mBOsBimBzsB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtB9jBxaBM?mBOsBimBzsB (mirror)
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBxaB+jBM?mBNsBirBzsB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBxaB+jBM?mBNsBirBzsB (mirror)
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBxaBMmBN?sBimBWtBTtB
+0.00 % [0/5040]: http://fumen.zui.jp/?v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LJvhGTtBxaBMmBN?sBimBWtBTtB (mirror)
+>>>
+OR  = 42.50 % [2142/5040]
+AND = 0.00 % [0/5040]

@@ -1,0 +1,15 @@
+setup
+-t
+v115@9gQpBewhVpwhCe3hAe2hZpJeAgH
+-p
+[^T]!
+--fill
+I
+--margin
+O
+-c
+yes
+-op
+T-Reverse(2,2)
+-e
+holes

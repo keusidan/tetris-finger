@@ -100,6 +100,45 @@ def record_percent(name, args):
     print("recorded", name)
 
 
+SETUP_CASES = [
+    ("a", ["-t", "v115@HhUpxhBeA81hCeA8yhD8AeB8JeAgH", "-p", "*!", "--fill", "i", "--margin", "o"]),
+    ("b", ["-t", "v115@9gTpFeTpFeTpFezhPeAgH", "--fill", "I", "--margin", "O", "-p", "*!", "-c", "yes"]),
+    ("c", ["-t", "v115@9gQpBewhVpwhCe3hAe2hZpJeAgH", "-p", "[^T]!", "--fill", "I", "--margin", "O", "-c", "yes"]),
+    ("d_none", ["-t", "v115@9gV4whCe1hCeA82hAeB8XpA8KeAgH", "--fill", "I", "--margin", "O", "--free", "S", "-p", "[^T]!", "-op", "T-Reverse(7,2)"]),
+    ("d_holes", ["-t", "v115@9gV4whCe1hCeA82hAeB8XpA8KeAgH", "--fill", "I", "--margin", "O", "--free", "S", "-p", "[^T]!", "-op", "T-Reverse(7,2)", "-e", "holes"]),
+    ("d_strict", ["-t", "v115@9gV4whCe1hCeA82hAeB8XpA8KeAgH", "--fill", "I", "--margin", "O", "--free", "S", "-p", "[^T]!", "-op", "T-Reverse(7,2)", "-e", "strict-holes"]),
+    ("a_strict", ["-t", "v115@HhUpxhBeA81hCeA8yhD8AeB8JeAgH", "-p", "*!", "--fill", "i", "--margin", "o", "-e", "strict-holes"]),
+    ("c_holes_op", ["-t", "v115@9gQpBewhVpwhCe3hAe2hZpJeAgH", "-p", "[^T]!", "--fill", "I", "--margin", "O", "-c", "yes", "-op", "T-Reverse(2,2)", "-e", "holes"]),
+]
+
+COVER_CASES = [  # (case name, extra args); fumens come from tests/compat/cover_fumens.txt
+    ("normal", []),
+    ("normal_p_yes", ["-P", "yes"]),
+    ("tsm_sb0", ["-M", "tsm", "-sb", "0"]),
+    ("tsm_sb1", ["-M", "tsm", "-sb", "1"]),
+    ("tsm_sb2", ["-M", "tsm", "-sb", "2"]),
+    ("tss_sb1", ["-M", "tss", "-sb", "1"]),
+    ("tsd_sb1", ["-M", "tsd", "-sb", "1"]),
+    ("tsd_sb2", ["-M", "tsd", "-sb", "2"]),
+    ("tsm_sb1_p_yes", ["-M", "tsm", "-sb", "1", "-P", "yes"]),
+    ("tsm_sb1_mirror", ["-M", "tsm", "-sb", "1", "-m", "yes"]),
+    ("tetris_sb1", ["-M", "tetris", "-sb", "1"]),
+]
+
+
+def record_cover(name, args):
+    d = os.path.join(OUT, name)
+    shutil.rmtree(d, ignore_errors=True)
+    write(os.path.join(d, "args"), "\n".join(args) + "\n")
+    write(os.path.join(d, "kind"), "cover\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, "out.csv")
+        out = subprocess.run(SFINDER + args + ["-lp", os.devnull, "-o", base], env=ENV, cwd=CWD, capture_output=True, text=True, check=True).stdout
+        write(os.path.join(d, "expected.txt"), out[out.index("# Output"):])
+        shutil.copy(base, os.path.join(d, "expected.csv"))
+    print("recorded", name)
+
+
 SEQ_CASES = [
     ("pass_basic", ["-p", "*p3"]),
     ("pass_distinct_no", ["-p", "TI,*p2", "-d", "no"]),
@@ -166,6 +205,12 @@ def main(select):
     for name, fx, extra in PERCENT_CASES:
         if not select or any(f"percent_{name}".startswith(x) for x in select):
             record_percent(f"percent_{name}", ["percent", "-fp", f"tests/fixtures/{fx}/field.txt", "-pp", f"tests/fixtures/{fx}/patterns.txt"] + extra)
+    for name, args in SETUP_CASES:
+        cases.append((f"setup_{name}", "setup", ["setup"] + args, {"expected.csv": (["-fo", "csv"], ".csv")}))
+    fumens = open(os.path.join(OUT, "cover_fumens.txt")).read().split()
+    for name, extra in COVER_CASES:
+        if not select or any(f"cover_{name}".startswith(x) for x in select):
+            record_cover(f"cover_{name}", ["cover", "-t"] + fumens + ["-pp", "tests/fixtures/h6_bag/patterns.txt"] + extra)
     for name, kind, args, outputs in cases:
         if select and not any(name.startswith(s) for s in select):
             continue

@@ -274,3 +274,52 @@ fn percent_output_matches() {
         assert_eq!(java, rust, "{}", case.name);
     }
 }
+
+// ---------------------------------------------------------------- setup
+
+#[test]
+fn setup_solutions_match() {
+    for case in cases("setup") {
+        // The `use` column is compared as a multiset: solution-finder names a solution with the order its
+        // pack search produced the pieces, which is not reproduced.
+        let key = |r: &Vec<String>| {
+            let mut pieces: Vec<char> = r[1].chars().collect();
+            pieces.sort();
+            (canon(&r[0]), pieces.into_iter().collect::<String>(), r[2].clone())
+        };
+        let java: Vec<_> = rows(&case.expected("expected.csv")).iter().map(key).collect();
+        let rust: Vec<_> = rows(&case.run(&["-fo", "csv"], ".csv")).iter().map(key).collect();
+        diff("setup rows", &case.name, java, rust);
+    }
+}
+
+// ---------------------------------------------------------------- cover
+
+/// `cover`: per-fumen rates and OR/AND on stdout, and the covered-sequence table (`-o` csv).
+#[test]
+fn cover_matches() {
+    for case in cases("cover") {
+        let tmp = std::env::temp_dir().join(format!("tf-cover-{}-{}", std::process::id(), case.name));
+        fs::create_dir_all(&tmp).unwrap();
+        let csv = tmp.join("out.csv");
+        let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger"))
+            .current_dir(root())
+            .args(&case.args)
+            .args(["-lp", "/dev/null", "-o"])
+            .arg(&csv)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let section = |t: &str| -> Vec<String> {
+            let s = &t[t.find("# Output").unwrap()..];
+            s.lines().take_while(|l| !l.starts_with("AND")).chain(s.lines().filter(|l| l.starts_with("AND")).take(1)).map(str::to_owned).collect()
+        };
+        assert_eq!(section(&case.expected("expected.txt")), section(&text), "{}: stdout", case.name);
+        // csv: header differs in naming; compare the sequence rows (sequence, then one O/X per fumen).
+        let java: Vec<String> = case.expected("expected.csv").lines().skip(1).map(str::to_owned).collect();
+        let rust: Vec<String> = fs::read_to_string(&csv).unwrap().lines().skip(1).map(str::to_owned).collect();
+        assert_eq!(java, rust, "{}: csv rows", case.name);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

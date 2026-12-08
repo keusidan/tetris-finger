@@ -1,0 +1,13 @@
+setup
+-t
+v115@9gV4whCe1hCeA82hAeB8XpA8KeAgH
+--fill
+I
+--margin
+O
+--free
+S
+-p
+[^T]!
+-op
+T-Reverse(7,2)

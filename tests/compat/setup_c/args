@@ -1,0 +1,11 @@
+setup
+-t
+v115@9gQpBewhVpwhCe3hAe2hZpJeAgH
+-p
+[^T]!
+--fill
+I
+--margin
+O
+-c
+yes
