@@ -58,13 +58,15 @@ def record(name, kind, args, outputs):
     print("recorded", name)
 
 
-def record_stdout(name, args):
+def record_stdout(name, args, cwd=None):
     """Commands that print to stdout (no -o/-lp): the exact stdout is the expectation."""
     d = os.path.join(OUT, name)
     shutil.rmtree(d, ignore_errors=True)
     write(os.path.join(d, "args"), "\n".join(args) + "\n")
     write(os.path.join(d, "kind"), "stdout\n")
-    out = subprocess.run(SFINDER + args, env=ENV, cwd=CWD, capture_output=True, text=True, check=True).stdout
+    if cwd:
+        write(os.path.join(d, "cwd"), cwd + "\n")
+    out = subprocess.run(SFINDER + args, env=ENV, cwd=os.path.join(CWD, cwd) if cwd else CWD, capture_output=True, text=True, check=True).stdout
     write(os.path.join(d, "expected.txt"), out)
     print("recorded", name)
 
@@ -207,6 +209,11 @@ def main(select):
             record_percent(f"percent_{name}", ["percent", "-fp", f"tests/fixtures/{fx}/field.txt", "-pp", f"tests/fixtures/{fx}/patterns.txt"] + extra)
     for name, args in SETUP_CASES:
         cases.append((f"setup_{name}", "setup", ["setup"] + args, {"expected.csv": (["-fo", "csv"], ".csv")}))
+    # verify kicks: `-K @name` reads kicks/<name>.properties from the working directory
+    for k in [None, "srs", "nokick180", "nokick90", "two_levels_of_reference"]:
+        name = f"verify_kicks_{k or 'default'}"
+        if not select or any(name.startswith(x) for x in select):
+            record_stdout(name, ["verify", "kicks"] + (["-K", "@" + k] if k else []), cwd="tests/compat/kickdir")
     fumens = open(os.path.join(OUT, "cover_fumens.txt")).read().split()
     # A fumen whose first page has a comment (with spaces and non-ASCII text).
     commented = "v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LYvAlvs2ACtDfET?or6Alvs2AGtDfETIPSBAPcQBgXHDBwUqRA1dUzB5XHDBw02?AAvhG9tQAAxaBimBThBftBOsBTtB"

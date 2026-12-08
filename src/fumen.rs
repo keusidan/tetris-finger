@@ -419,17 +419,12 @@ pub fn encode(pages: &[Page]) -> String {
     }
 
     let data: String = w.values.iter().map(|&v| TABLE[v as usize] as char).collect();
+    // A `?` follows every 47th character from the 42nd (solution-finder: also at the very end).
     let mut out = String::from("v115@");
-    if data.len() < 41 {
-        out.push_str(&data);
-    } else {
-        out.push_str(&data[..42.min(data.len())]);
-        let mut rest = &data[42.min(data.len())..];
-        while !rest.is_empty() {
-            let n = rest.len().min(47);
+    for (i, c) in data.chars().enumerate() {
+        out.push(c);
+        if i % 47 == 41 {
             out.push('?');
-            out.push_str(&rest[..n]);
-            rest = &rest[n..];
         }
     }
     out

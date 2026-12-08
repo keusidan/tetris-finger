@@ -245,7 +245,9 @@ fn path_html_matches() {
 #[test]
 fn util_stdout_matches() {
     for case in cases("stdout") {
-        let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger")).current_dir(root()).args(&case.args).output().unwrap();
+        // A case may run in another directory (relative to the repository root) via a `cwd` file.
+        let cwd = fs::read_to_string(case.dir.join("cwd")).map(|c| root().join(c.trim())).unwrap_or_else(|_| root());
+        let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger")).current_dir(cwd).args(&case.args).output().unwrap();
         assert!(out.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&out.stderr));
         let rust = String::from_utf8_lossy(&out.stdout).into_owned();
         let java = case.expected("expected.txt");
