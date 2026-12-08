@@ -1,0 +1,8 @@
+util
+seq
+-p
+*p5
+-M
+forward
+-l
+3

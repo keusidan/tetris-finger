@@ -1,0 +1,13 @@
+path
+-fp
+tests/fixtures/h6_bag/field.txt
+-pp
+tests/fixtures/h6_bag/patterns.txt
+-H
+use
+-d
+softdrop
+-L
+2
+-so
+no

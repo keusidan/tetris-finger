@@ -239,7 +239,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 tetris_finger::piece::Rotation::Left => "L",
             };
             let (mini_mark, spin_name) = if search_roof {
-                (if mini(s) { "O" } else { "X" }, if s.name == TSpinName::Regular && s.kind != TSpin::Mini { String::new() } else { name(s) })
+                (
+                    if mini(s) { "O" } else { "X" },
+                    match (s.kind, s.name) {
+                        (_, TSpinName::Neo) => "NEO",
+                        (TSpin::Regular, TSpinName::Fin) => "FIN",
+                        (TSpin::Regular, TSpinName::Iso) => "ISO",
+                        _ => "",
+                    }
+                    .to_owned(),
+                )
             } else {
                 ("X", String::new())
             };

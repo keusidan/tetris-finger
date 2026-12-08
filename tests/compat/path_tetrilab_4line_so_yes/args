@@ -1,0 +1,13 @@
+path
+-fp
+tests/fixtures/tetrilab_4line/field.txt
+-pp
+tests/fixtures/tetrilab_4line/patterns.txt
+-H
+use
+-d
+softdrop
+-L
+2
+-so
+yes

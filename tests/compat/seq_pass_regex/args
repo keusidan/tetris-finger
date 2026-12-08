@@ -1,0 +1,8 @@
+util
+seq
+-p
+*p4
+-e
+^T
+-ne
+I$

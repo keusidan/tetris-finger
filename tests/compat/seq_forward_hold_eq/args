@@ -1,0 +1,8 @@
+util
+seq
+-p
+TILJ,SZO
+-M
+forward
+-n
+hold=1

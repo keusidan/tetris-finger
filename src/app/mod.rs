@@ -8,6 +8,7 @@ pub mod percent;
 pub mod ren;
 pub mod setup;
 pub mod spin;
+pub mod seq;
 pub mod util;
 pub mod verify;
 

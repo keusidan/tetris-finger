@@ -1,0 +1,255 @@
+//! Compatibility with solution-finder on recorded runs.
+//!
+//! `tests/compat/<case>/` holds the command line (`args`, one argument per line, relative to the
+//! repository root), which comparison to apply (`kind`) and the files solution-finder wrote for it
+//! (`expected*`, recorded by `scripts/make_golden.py`). Each case runs the built binary and compares
+//! normalised outputs: solutions as sets, section titles and counts, ordering where the order is specified.
+
+use regex::Regex;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use tetris_finger::colorfield::{EMPTY, GRAY, color_piece};
+use tetris_finger::fumen;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+struct Case {
+    dir: PathBuf,
+    name: String,
+    args: Vec<String>,
+}
+
+impl Case {
+    fn expected(&self, file: &str) -> String {
+        fs::read_to_string(self.dir.join(file)).unwrap_or_else(|e| panic!("{}: {file}: {e}", self.name))
+    }
+
+    /// Run the binary with the case's arguments plus `extra`; returns the output file `<base><suffix>`.
+    fn run(&self, extra: &[&str], suffix: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("tf-compat-{}-{n}-{}", std::process::id(), self.name));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let base = tmp.join("out");
+        let log = tmp.join("log.txt");
+        let status = Command::new(env!("CARGO_BIN_EXE_tetris-finger"))
+            .current_dir(root())
+            .args(&self.args)
+            .args(extra)
+            .arg("-lp")
+            .arg(&log)
+            .arg("-o")
+            .arg(&base)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{}: {}", self.name, String::from_utf8_lossy(&status.stderr));
+        let path = format!("{}{suffix}", base.display());
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {path}: {e}", self.name));
+        let _ = fs::remove_dir_all(&tmp);
+        text
+    }
+}
+
+fn cases(kind: &str) -> Vec<Case> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root().join("tests/compat")).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.is_dir() || fs::read_to_string(dir.join("kind")).map(|k| k.trim() != kind).unwrap_or(true) {
+            continue;
+        }
+        let args = fs::read_to_string(dir.join("args")).unwrap().lines().map(str::to_owned).collect();
+        out.push(Case { name: dir.file_name().unwrap().to_string_lossy().into_owned(), dir, args });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    assert!(!out.is_empty(), "no {kind} cases");
+    out
+}
+
+/// Field text of every page (pieces and the page's own piece drawn), so equal solutions compare equal
+/// whatever the fumen's encoding, page split or comment.
+fn canon(url: &str) -> String {
+    let data: String = url.split("115@").nth(1).unwrap().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/')).collect();
+    let pages = fumen::decode(&format!("v115@{data}")).unwrap();
+    let mut out = String::new();
+    for p in &pages {
+        let f = p.field_with_piece();
+        let top = (0..23).rev().find(|&y| (0..10).any(|x| f.get(x, y) != EMPTY)).map_or(0, |y| y + 1);
+        for y in (0..top).rev() {
+            for x in 0..10 {
+                out.push(match f.get(x, y) {
+                    EMPTY => '_',
+                    GRAY => 'X',
+                    c => color_piece(c).map_or('?', |p| p.name()),
+                });
+            }
+            out.push('/');
+        }
+        out.push('|');
+    }
+    out
+}
+
+fn rows(csv: &str) -> Vec<Vec<String>> {
+    csv.lines().skip(1).filter(|l| !l.is_empty()).map(|l| l.split(',').map(str::to_owned).collect()).collect()
+}
+
+fn diff<T: std::fmt::Debug + Ord + Clone>(what: &str, name: &str, mut java: Vec<T>, mut rust: Vec<T>) {
+    java.sort();
+    rust.sort();
+    if java != rust {
+        let only_java: Vec<&T> = java.iter().filter(|x| !rust.contains(x)).take(3).collect();
+        let only_rust: Vec<&T> = rust.iter().filter(|x| !java.contains(x)).take(3).collect();
+        panic!("{name}: {what} differs (java {} / rust {}); only java: {only_java:?}; only rust: {only_rust:?}", java.len(), rust.len());
+    }
+}
+
+// ---------------------------------------------------------------- spin
+
+/// (title, [(clear, hole, piece)]) per section; a Rust title carries a trailing ` (n)`.
+fn spin_sections(html: &str) -> Vec<(String, Vec<(u32, u32, u32)>)> {
+    let title = Regex::new(r"<h2>([^<]*)</h2>").unwrap();
+    let item = Regex::new(r"\[clear=(\d+), hole=(\d+), piece=(\d+)\]").unwrap();
+    let count = Regex::new(r" \(\d+\)$").unwrap();
+    let marks: Vec<(usize, String)> = title
+        .captures_iter(html)
+        .map(|c| (c.get(0).unwrap().start(), count.replace(c[1].trim(), "").into_owned()))
+        .filter(|(_, t)| t != "Index")
+        .collect();
+    let mut out = Vec::new();
+    for (i, (start, name)) in marks.iter().enumerate() {
+        let end = marks.get(i + 1).map_or(html.len(), |m| m.0);
+        let triples = item.captures_iter(&html[*start..end]).map(|c| (c[1].parse().unwrap(), c[2].parse().unwrap(), c[3].parse().unwrap())).collect();
+        out.push((name.clone(), triples));
+    }
+    out
+}
+
+fn spin_name(n: &str) -> &str {
+    if matches!(n, "Regular" | "MINI") { "" } else { n }
+}
+
+#[test]
+fn spin_solutions_match() {
+    for case in cases("spin") {
+        let java = rows(&case.expected("expected.csv"));
+        let rust = rows(&case.run(&["-fo", "csv"], ".csv"));
+        let key = |r: &Vec<String>| (canon(&r[0]), r[1].clone(), r[3].clone(), r[4].clone(), r[5].clone(), spin_name(&r[6]).to_owned(), r[7].clone(), r[8].clone());
+        diff("solutions", &case.name, java.iter().map(key).collect(), rust.iter().map(key).collect());
+    }
+}
+
+#[test]
+fn spin_java_csv_matches() {
+    for case in cases("spin") {
+        let java_text = case.expected("expected.csv");
+        let rust_text = case.run(&["--csv-java"], ".csv");
+        assert_eq!(java_text.lines().next(), rust_text.lines().next(), "{}: header", case.name);
+        let (java, rust) = (rows(&java_text), rows(&rust_text));
+        let key = |r: &Vec<String>| {
+            let mut pieces: Vec<char> = r[2].chars().collect();
+            pieces.sort();
+            (canon(&r[0]), pieces, r[1..2].to_vec(), r[3..].to_vec())
+        };
+        diff("rows", &case.name, java.iter().map(key).collect(), rust.iter().map(key).collect());
+        // Listed by solution-finder's priority.
+        let priority = |r: &Vec<String>| {
+            let n = |i: usize| r[i].parse::<u64>().unwrap();
+            (r[5] == "O") as u64 * 20 * 24 * 24 * 500 + n(8) * 20 * 24 * 24 + (n(7) - n(4)) * 20 * 24 + n(11) * 20 + n(3)
+        };
+        let order = |rows: &[Vec<String>]| rows.iter().map(priority).collect::<Vec<_>>();
+        assert_eq!(order(&java), order(&rust), "{}: priority order", case.name);
+    }
+}
+
+#[test]
+fn spin_html_sections_match() {
+    for case in cases("spin") {
+        let java = spin_sections(&case.expected("expected.html"));
+        let rust = spin_sections(&case.run(&["-or", "priority"], ".html"));
+        let names = |s: &[(String, Vec<(u32, u32, u32)>)]| s.iter().map(|(n, v)| (n.clone(), v.len())).collect::<Vec<_>>();
+        assert_eq!(names(&java), names(&rust), "{}: sections", case.name);
+        for (j, r) in java.iter().zip(&rust) {
+            assert_eq!(j.1, r.1, "{}: order in {}", case.name, j.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ren
+
+fn ren_sections(html: &str) -> BTreeMap<u32, Vec<String>> {
+    let title = Regex::new(r"<h2>(\d+) Ren</h2>").unwrap();
+    let link = Regex::new(r"<a href=[^>]*>([^<]*)</a>").unwrap();
+    let marks: Vec<(usize, u32)> = title.captures_iter(html).map(|c| (c.get(0).unwrap().start(), c[1].parse().unwrap())).collect();
+    let mut out = BTreeMap::new();
+    for (i, (start, ren)) in marks.iter().enumerate() {
+        let end = marks.get(i + 1).map_or(html.len(), |m| m.0);
+        let mut ops: Vec<String> = link.captures_iter(&html[*start..end]).map(|c| c[1].to_owned()).collect();
+        ops.sort();
+        out.insert(*ren, ops);
+    }
+    out
+}
+
+#[test]
+fn ren_routes_match() {
+    for case in cases("ren") {
+        let java = ren_sections(&case.expected("expected.html"));
+        let rust = ren_sections(&case.run(&[], ".html"));
+        assert_eq!(java, rust, "{}", case.name);
+    }
+}
+
+// ---------------------------------------------------------------- path html
+
+struct PathPage {
+    solutions: String,
+    sequences: String,
+    sections: BTreeMap<String, Vec<(String, String)>>,
+}
+
+fn path_page(html: &str) -> PathPage {
+    let head = Regex::new(r"<div>(\d+) solutions <span[^>]*>\[(\d+) input sequences\]").unwrap().captures(html).unwrap();
+    let section = Regex::new(r"(?s)<section id='(\w+)'>(.*?)</section>").unwrap();
+    let item = Regex::new(r"/ ([\d.]+) % <span[^>]*>\[(\d+)\]").unwrap();
+    let mut sections = BTreeMap::new();
+    for c in section.captures_iter(html) {
+        let mut v: Vec<(String, String)> = item.captures_iter(&c[2]).map(|i| (i[1].to_owned(), i[2].to_owned())).collect();
+        v.sort();
+        sections.insert(c[1].to_owned(), v);
+    }
+    PathPage { solutions: head[1].to_owned(), sequences: head[2].to_owned(), sections }
+}
+
+#[test]
+fn path_html_matches() {
+    for case in cases("pathhtml") {
+        let unique_java = path_page(&case.expected("expected_unique.html"));
+        let unique_rust = path_page(&case.run(&["-f", "html"], "_unique.html"));
+        assert_eq!((&unique_java.solutions, &unique_java.sequences), (&unique_rust.solutions, &unique_rust.sequences), "{}: unique header", case.name);
+        assert_eq!(unique_java.sections, unique_rust.sections, "{}: unique sections", case.name);
+        // The minimal set has the same size; which of several equivalent solutions is kept may differ.
+        let minimal_java = path_page(&case.expected("expected_minimal.html"));
+        let minimal_rust = path_page(&case.run(&["-f", "html"], "_minimal.html"));
+        assert_eq!(minimal_java.solutions, minimal_rust.solutions, "{}: minimal count", case.name);
+    }
+}
+
+// ---------------------------------------------------------------- stdout commands
+
+/// `util seq` prints one sequence per line in an order the algorithm defines: compare it exactly.
+#[test]
+fn util_seq_stdout_matches() {
+    for case in cases("stdout") {
+        let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger")).current_dir(root()).args(&case.args).output().unwrap();
+        assert!(out.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&out.stderr));
+        let rust = String::from_utf8_lossy(&out.stdout).into_owned();
+        let java = case.expected("expected.txt");
+        let (j, r): (Vec<&str>, Vec<&str>) = (java.lines().collect(), rust.lines().collect());
+        assert_eq!(j, r, "{}: stdout differs", case.name);
+    }
+}
