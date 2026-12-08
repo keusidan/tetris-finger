@@ -235,6 +235,16 @@ impl Sequences {
         seen.len()
     }
 
+    /// Every distinct truncated sequence, in no particular order.
+    pub fn distinct_sequences(&self) -> Vec<Vec<Piece>> {
+        let mut seen: FxHashSet<Vec<Piece>> = FxHashSet::default();
+        let mut buf = Vec::new();
+        for root in self.roots() {
+            self.collect(root, &mut buf, &mut seen);
+        }
+        seen.into_iter().collect()
+    }
+
     fn collect(&self, state: SeqState, buf: &mut Vec<Piece>, seen: &mut FxHashSet<Vec<Piece>>) {
         let mut out = [(Piece::T, state); 7];
         let n = self.next(state, &mut out);

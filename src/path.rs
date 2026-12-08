@@ -20,6 +20,10 @@ pub struct PathRequest<'a> {
     pub lut: Option<&'a Lut>,
     /// Also record, for each solution, which sequences it can be built from (needed by [`select_minimal`]).
     pub track_sequences: bool,
+    /// `--specified-only`: with `false` the minimal set also counts the sequences reachable by hold.
+    pub specified_only: bool,
+    /// Also record the sequences covered as given (`--specified-only yes`) when the minimal set uses `specified_only: false`.
+    pub track_specified: bool,
 }
 
 /// One perfect clear: the piece operations in a valid build order.
@@ -49,6 +53,9 @@ pub struct PathResult {
     pub solutions: Vec<Solution>,
     /// Same solutions and order as `solutions`; empty unless `track_sequences`.
     pub covered: Vec<Bits>,
+    /// Sequences each solution covers as given; only filled when `track_specified` is set and
+    /// `specified_only` is false (otherwise `covered` is already this).
+    pub specified: Vec<Bits>,
     pub stats: PathStats,
 }
 
@@ -99,7 +106,7 @@ pub fn solution_cells(
 }
 
 /// One build-order search result: the solution and, if requested, the sequences it covers.
-type Found = (Solution, Option<Bits>);
+type Found = (Solution, Option<Bits>, Option<Bits>);
 
 fn finish(
     mut found: Vec<Found>,
@@ -112,13 +119,16 @@ fn finish(
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut solutions = Vec::with_capacity(found.len());
     let mut covered = Vec::new();
-    for (s, c) in found {
+    let mut specified = Vec::new();
+    for (s, c, sp) in found {
         solutions.push(s);
         covered.extend(c);
+        specified.extend(sp);
     }
     PathResult {
         solutions,
         covered,
+        specified,
         stats: PathStats {
             need_pieces: need,
             pop_count: pop,
@@ -147,6 +157,47 @@ fn covered_sequences(
     edges.dedup();
     let graph = StackGraph::from_parts(ctx.field, vec![(1, edges)]);
     evaluate(&graph, dfa, ctx.use_hold)
+}
+
+/// Every order in which the pieces can be stacked (hold ignored), as piece-index sequences.
+fn stack_orders(builder: &mut Builder, ctx: &BuildContext, pieces: &[&PackPiece]) -> rustc_hash::FxHashSet<crate::path_hold::Seq> {
+    use crate::field::Grid;
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let mut edges: Vec<(Grid, u8, Grid)> = Vec::new();
+    if !builder.stack_graph(ctx, pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
+        return FxHashSet::default();
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut next: FxHashMap<Grid, Vec<(u8, Grid)>> = FxHashMap::default();
+    for &(from, p, to) in &edges {
+        next.entry(from).or_default().push((p, to));
+    }
+    fn walk(state: Grid, next: &FxHashMap<Grid, Vec<(u8, Grid)>>, memo: &mut FxHashMap<Grid, Vec<crate::path_hold::Seq>>) -> Vec<crate::path_hold::Seq> {
+        if let Some(v) = memo.get(&state) {
+            return v.clone();
+        }
+        let mut out: FxHashSet<crate::path_hold::Seq> = FxHashSet::default();
+        match next.get(&state) {
+            None => {
+                out.insert(Vec::new());
+            }
+            Some(list) => {
+                for &(p, to) in list {
+                    for tail in walk(to, next, memo) {
+                        let mut seq = Vec::with_capacity(tail.len() + 1);
+                        seq.push(p);
+                        seq.extend(tail);
+                        out.insert(seq);
+                    }
+                }
+            }
+        }
+        let v: Vec<_> = out.into_iter().collect();
+        memo.insert(state, v.clone());
+        v
+    }
+    walk(ctx.field.grid, &next, &mut FxHashMap::default()).into_iter().collect()
 }
 
 /// solution-finder's `Selector`: keep only solutions whose covered sequences are not
@@ -200,7 +251,11 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
 
     let sequences = Sequences::new(request.patterns.clone(), pop);
     let counters = CounterFilter::new(sequences.maximal_counters());
-    let dfa = request.track_sequences.then(|| SeqDfa::new(&sequences));
+    let dfa = (request.track_sequences && (request.specified_only || request.track_specified)).then(|| SeqDfa::new(&sequences));
+    let universe = (request.track_sequences && !request.specified_only).then(|| {
+        let all = Sequences::new(request.patterns.clone(), usize::MAX).distinct_sequences();
+        crate::path_hold::HoldUniverse::new(&all, need, request.use_hold)
+    });
     let packer = Packer::new(request.field);
     let ctx = BuildContext {
         field: request.field,
@@ -214,10 +269,12 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
         let solution = Solution {
             operations: operations(request.field, pieces, &order),
         };
-        let bits = dfa
-            .as_ref()
-            .map(|d| covered_sequences(builder, &ctx, pieces, d));
-        Some((solution, bits))
+        let specified = dfa.as_ref().map(|d| covered_sequences(builder, &ctx, pieces, d));
+        let (bits, specified) = match &universe {
+            Some(u) => (Some(u.covered(&stack_orders(builder, &ctx, pieces))), if request.track_specified { specified } else { None }),
+            None => (specified, None),
+        };
+        Some((solution, bits, specified))
     };
 
     let lut = request.lut.filter(|l| l.pieces == need && l.applies(request.field, request.movement));

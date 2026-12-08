@@ -24,6 +24,7 @@ pub mod kicks;
 pub mod lut;
 pub mod pack;
 pub mod path;
+pub mod path_hold;
 pub mod percent;
 pub mod pattern;
 pub mod piece;

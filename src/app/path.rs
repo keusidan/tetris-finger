@@ -35,15 +35,15 @@ pub const SPEC: Spec = &[
 
 /// solution-finder's rule: strip the extension; an empty name or a directory gets "path".
 pub fn unique_output_path(base: &str) -> PathBuf {
-    suffixed_output_path(base, "unique")
+    suffixed_output_path(base, "unique", "txt")
 }
 
 /// Same naming rule for the `--max-layer 2` file.
 pub fn minimal_output_path(base: &str) -> PathBuf {
-    suffixed_output_path(base, "minimal")
+    suffixed_output_path(base, "minimal", "txt")
 }
 
-fn suffixed_output_path(base: &str, kind: &str) -> PathBuf {
+fn suffixed_output_path(base: &str, kind: &str, ext: &str) -> PathBuf {
     let sep = base.rfind(['/', '\\']).map_or(0, |i| i + 1);
     let mut name = match base[sep..].rfind('.') {
         Some(dot) => base[..sep + dot].to_owned(),
@@ -52,7 +52,7 @@ fn suffixed_output_path(base: &str, kind: &str) -> PathBuf {
     if name.is_empty() || name.ends_with('/') || name.ends_with('\\') {
         name.push_str("path");
     }
-    PathBuf::from(format!("{name}_{kind}.txt"))
+    PathBuf::from(format!("{name}_{kind}.{ext}"))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -62,14 +62,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let reserved_mode = opts.yes_no("reserved", false)?;
+    let mut html = false;
     match opts.get("format").map(str::to_ascii_lowercase).as_deref() {
         None | Some("fumen") => {}
+        Some("html" | "link") => html = true,
         Some("csv") => {
             return Err("CSV output was removed: path writes one fumen (v115@...) per solution. \
                         Use `tetris-finger util fumen -M ops` to read the operations."
                 .to_owned());
         }
-        Some(other) => return Err(format!("Unsupported format: {other} (only fumen)")),
+        Some(other) => return Err(format!("Unsupported format: {other} (fumen, html)")),
     }
     // 1: unique only (default), 2: also the minimal set.
     let layer: u8 = match opts.get("max-layer") {
@@ -77,11 +79,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("2") => 2,
         Some(other) => return Err(format!("--max-layer {other} is not supported (1 or 2)")),
     };
-    // `-so yes` (solution-finder's default) selects the minimal set over the given sequences.
-    // `-so no` (sequences widened by hold reordering) is not implemented.
-    if !opts.yes_no("specified-only", true)? {
-        return Err("--specified-only no is not supported (only yes, the default)".to_owned());
-    }
+    // `-so yes` (solution-finder's default) selects the minimal set over the given sequences;
+    // `-so no` also counts the sequences reachable from them by hold.
+    let specified_only = opts.yes_no("specified-only", true)?;
 
     let mut log = Log::new(&opts);
     let loaded = load_field(&mut opts, SPEC, true)?;
@@ -120,7 +120,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let pool = thread_pool(&opts)?;
     let lut = load_lut(&opts, &field, &mut log)?;
-    let request = PathRequest { field: &field, patterns, use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 };
+    let request = PathRequest { field: &field, patterns, use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 || html, specified_only, track_specified: html };
     let mut result = match pool.install(|| path::run(&request)) {
         Ok(r) => r,
         Err(e) => {
@@ -141,9 +141,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .collect();
         let mut it = keep.iter();
         result.solutions.retain(|_| *it.next().unwrap());
-        if !result.covered.is_empty() {
-            let mut it = keep.iter();
-            result.covered.retain(|_| *it.next().unwrap());
+        for list in [&mut result.covered, &mut result.specified] {
+            if !list.is_empty() {
+                let mut it = keep.iter();
+                list.retain(|_| *it.next().unwrap());
+            }
         }
     }
 
@@ -161,12 +163,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let unique_path = unique_output_path(opts.get("output-base").unwrap_or("output/path.csv"));
     // One fumen per solution: the field, then one page per piece in build order
     // (pieces lock and lines clear between pages, like the game).
-    let mut text = String::new();
-    for solution in &result.solutions {
-        let pages = fumen::pages_from_ops(&base, &solution.operations, "");
-        text.push_str(&fumen::encode(&pages));
-        text.push('\n');
-    }
+    let output_base = opts.get("output-base").unwrap_or("output/path.csv").to_owned();
+    let unique_path = if html { suffixed_output_path(&output_base, "unique", "html") } else { unique_path };
+    let all: Vec<usize> = (0..result.solutions.len()).collect();
+    let text = if html {
+        html_page(&base, &field, &result, &all)
+    } else {
+        let mut text = String::new();
+        for solution in &result.solutions {
+            let pages = fumen::pages_from_ops(&base, &solution.operations, "");
+            text.push_str(&fumen::encode(&pages));
+            text.push('\n');
+        }
+        text
+    };
     write_output(&unique_path, &text)?;
 
     log.out("# Output file");
@@ -174,14 +184,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out(format!("  -> {}", unique_path.display()));
     if layer >= 2 {
         let keep = path::select_minimal(&result.covered);
-        let mut text = String::new();
-        for &i in &keep {
-            let pages = fumen::pages_from_ops(&base, &result.solutions[i].operations, "");
-            text.push_str(&fumen::encode(&pages));
-            text.push('\n');
-        }
-        let minimal_path =
-            minimal_output_path(opts.get("output-base").unwrap_or("output/path.csv"));
+        let text = if html {
+            html_page(&base, &field, &result, &keep)
+        } else {
+            let mut text = String::new();
+            for &i in &keep {
+                let pages = fumen::pages_from_ops(&base, &result.solutions[i].operations, "");
+                text.push_str(&fumen::encode(&pages));
+                text.push('\n');
+            }
+            text
+        };
+        let minimal_path = if html { suffixed_output_path(&output_base, "minimal", "html") } else { minimal_output_path(&output_base) };
         write_output(&minimal_path, &text)?;
         log.out(format!("Found path [minimal] = {}", keep.len()));
         log.out(format!("  -> {}", minimal_path.display()));
@@ -191,6 +205,89 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out("done");
     log.save();
     Ok(())
+}
+
+
+/// solution-finder's HTML result page: solutions without / with line clears (by how many input
+/// sequences each covers), each linking to its fumen, and a link to every solution on one fumen.
+fn html_page(base: &tetris_finger::colorfield::ColorField, field: &tetris_finger::field::FieldDef, result: &path::PathResult, indexes: &[usize]) -> String {
+    use tetris_finger::colorfield::piece_color;
+    let shown = if result.specified.is_empty() { &result.covered } else { &result.specified };
+    let total = shown.first().map_or(0, |b| b.len);
+    struct Item {
+        label: String,
+        link: String,
+        counter: u64,
+        deleted: bool,
+        names: String,
+        page: fumen::Page,
+        order: (bool, usize, Vec<(usize, usize)>),
+    }
+    let mut items: Vec<Item> = indexes
+        .iter()
+        .map(|&i| {
+            let solution = &result.solutions[i];
+            let counter: u64 = shown[i].words.iter().map(|w| w.count_ones() as u64).sum();
+            let cells = path::solution_cells(field, &solution.operations);
+            // A piece whose blocks skip a row sits across a row that was cleared earlier.
+            let deleted = cells.chunks(4).any(|c| {
+                let mut rows: Vec<usize> = c.iter().map(|&(_, _, y)| y).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                rows.last().unwrap() - rows[0] + 1 != rows.len()
+            });
+            let names: String = solution.operations.iter().map(|p| p.piece.name()).collect();
+            let percent = if total == 0 { 0.0 } else { counter as f64 / total as f64 * 100.0 };
+            let pages = fumen::pages_from_ops(base, &solution.operations, &format!("{percent:.1} % : {names}"));
+            let mut drawn = base.clone();
+            drawn.rows.resize(tetris_finger::colorfield::FUMEN_HEIGHT, [EMPTY; WIDTH]);
+            for &(piece, x, y) in &cells {
+                drawn.set(x, y, piece_color(piece));
+            }
+            let mut page = fumen::Page::new(drawn);
+            page.comment = format!("{percent:.1} % : {names}");
+            let label = solution.operations.iter().map(|p| format!("{}-{}", p.piece.name(), p.rotation.long_name())).collect::<Vec<_>>().join(" ");
+            Item {
+                link: format!(
+                    "<a href='{}'>{label}</a> / {percent:.1} % <span style='color: #999'>[{counter}]</span>",
+                    fumen::url(&fumen::encode(&pages))
+                ),
+                label,
+                counter,
+                deleted,
+                names,
+                page,
+                order: (deleted, solution.operations.len(), solution.operations.iter().map(|p| (p.piece.index(), p.rotation.index())).collect()),
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| b.counter.cmp(&a.counter).then_with(|| a.order.cmp(&b.order)));
+    let mut out = String::from("<!DOCTYPE html>\n<html lang=ja><head><meta charset=\"utf-8\"><title>Path Result</title></head><body>\n<header>\n");
+    out.push_str(&format!("<div>{} solutions <span style='color: #999'>[{total} input sequences]</span></div>\n", items.len()));
+    if !items.is_empty() {
+        let pages: Vec<fumen::Page> = items.iter().map(|i| i.page.clone()).collect();
+        out.push_str(&format!("<div><a href='{}'>All solutions</a></div>\n", fumen::url(&fumen::encode(&pages))));
+    }
+    out.push_str("</header>\n");
+    let mut first = true;
+    for (deleted, id, title) in [(false, "notdeletedline", "ライン消去なし"), (true, "deletedline", "ライン消去あり")] {
+        let group: Vec<&Item> = items.iter().filter(|i| i.deleted == deleted).collect();
+        if group.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push_str("<hr>\n");
+        }
+        first = false;
+        out.push_str(&format!("<section id='{id}'>\n<h2>{title}</h2>\n"));
+        for item in group {
+            out.push_str(&format!("<div>{}</div>\n", item.link));
+        }
+        out.push_str("</section>\n");
+    }
+    out.push_str("</body>\n</html>\n");
+    let _ = items.iter().map(|i| (&i.label, &i.names)).count();
+    out
 }
 
 #[cfg(test)]
