@@ -165,6 +165,67 @@ SEQ_CASES = [
 ]
 
 
+# --- util fig: fumens made with the library's encoder (a 5-piece game with and without a `#Q=` quiz) ---
+FIG_QUIZ = "v115@HhQpIeywGeF8NexRYZAFLDmClcJSAVztSAVG88A4N8?8AZiHgCzAAAAvhDVrBetBzhBXbB"
+FIG_QUIZ_UNLOCKED = "v115@HhQpIeywGeF8NexRYZAFLDmClcJSAVztSAVG88A4N8?8AZiHgCzAAAAvhDVrBetBzhfXbB"
+FIG_NO_QUIZ = "v115@HhQpIeywGeF8NexRJvhDVrBetBzhBXbB"
+
+
+def fig_fumens():
+    names = ("per_page", "tall")
+    lines = open(os.path.join(OUT, "fig_fumens.txt")).read().split()
+    return dict(zip(names, lines))
+
+
+def record_fig(name, args, fmt):
+    """`util fig`: PNG frames (`expected_NNN.png`) or a GIF (`expected.gif`) recorded from solution-finder."""
+    d = os.path.join(OUT, name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    write(os.path.join(d, "args"), "\n".join(args) + "\n")
+    write(os.path.join(d, "kind"), "fig\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copytree(os.path.join(ROOT, "src", "app", "themes"), os.path.join(tmp, "theme"))
+        os.makedirs(os.path.join(tmp, "out"))
+        subprocess.run(SFINDER + args + ["-lp", os.devnull, "-o", "out/fig"], env=ENV, cwd=tmp, capture_output=True, check=True)
+        if fmt == "gif":
+            shutil.copy(os.path.join(tmp, "out", "fig.gif"), os.path.join(d, "expected.gif"))
+        else:
+            (sub,) = [x for x in os.listdir(os.path.join(tmp, "out")) if os.path.isdir(os.path.join(tmp, "out", x))]
+            for f in sorted(os.listdir(os.path.join(tmp, "out", sub))):
+                shutil.copy(os.path.join(tmp, "out", sub, f), os.path.join(d, "expected_" + f.rsplit("_", 1)[1]))
+    print("recorded", name)
+
+
+def fig_cases():
+    f = fig_fumens()
+    q, n, per, tall, unlocked = FIG_QUIZ, FIG_NO_QUIZ, f["per_page"], f["tall"], FIG_QUIZ_UNLOCKED
+    png = ["-F", "png"]
+    return [
+        ("basic_quiz", "png", ["-t", q] + png),
+        ("right_quiz", "png", ["-t", q, "-f", "right"] + png),
+        ("noframe_quiz", "png", ["-t", q, "-f", "no"] + png),
+        ("hold_hidden", "png", ["-t", q, "-H", "hidden"] + png),
+        ("no_quiz", "png", ["-t", n] + png),
+        ("no_quiz_noframe", "png", ["-t", n, "-f", "no"] + png),
+        ("theme_four", "png", ["-t", q, "-c", "four"] + png),
+        ("theme_fumen", "png", ["-t", q, "-c", "fumen"] + png),
+        ("theme_mipi", "png", ["-t", q, "-c", "mipi"] + png),
+        ("per_page_start3", "png", ["-t", per, "-s", "3"] + png),
+        ("per_page_start4_end5", "png", ["-t", per, "-s", "4", "-e", "5"] + png),
+        ("per_page_right_next2", "png", ["-t", per, "-f", "right", "-n", "2"] + png),
+        ("next0", "png", ["-t", q, "-n", "0"] + png),
+        ("next8", "png", ["-t", q, "-n", "8"] + png),
+        ("tall_field", "png", ["-t", tall] + png),
+        ("line5", "png", ["-t", q, "-l", "5"] + png),
+        ("unlocked_page", "png", ["-t", unlocked] + png),
+        ("gif_basic", "gif", ["-t", q]),
+        ("gif_noloop_delay5", "gif", ["-t", q, "-L", "false", "-d", "5"]),
+        ("gif_four_right", "gif", ["-t", q, "-c", "four", "-f", "right"]),
+        ("gif_no_quiz", "gif", ["-t", n]),
+    ]
+
+
 def main(select):
     cases = []
     # --- spin ---
@@ -240,6 +301,9 @@ def main(select):
     for name, extra in COVER_CASES:
         if not select or any(f"cover_{name}".startswith(x) for x in select):
             record_cover(f"cover_{name}", ["cover", "-t"] + fumens + ["-pp", "tests/fixtures/h6_bag/patterns.txt"] + extra)
+    for name, fmt, args in fig_cases():
+        if not select or any(f"fig_{name}".startswith(x) for x in select):
+            record_fig(f"fig_{name}", ["util", "fig"] + args, fmt)
     for name, kind, args, outputs in cases:
         if select and not any(name.startswith(s) for s in select):
             continue

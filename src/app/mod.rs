@@ -2,6 +2,7 @@
 
 pub mod common;
 pub mod cover;
+pub mod fig;
 pub mod lut;
 pub mod path;
 pub mod percent;

@@ -10,8 +10,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("seq") => super::seq::seq(&args[1..]),
         Some("fumen") => fumen_util(&args[1..]),
-        Some("fig") => Err("util fig (image output) is not implemented".to_owned()),
-        _ => Err("usage: tetris-finger util <seq|fumen> [OPTIONS]".to_owned()),
+        Some("fig") => super::fig::fig(&args[1..]),
+        _ => Err("usage: tetris-finger util <seq|fumen|fig> [OPTIONS]".to_owned()),
     }
 }
 

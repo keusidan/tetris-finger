@@ -325,3 +325,79 @@ fn cover_matches() {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+// ---------------------------------------------------------------- util fig
+
+/// RGB pixels of a PNG file.
+fn decode_png(path: &std::path::Path) -> (u32, u32, Vec<u8>) {
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgb, "{}", path.display());
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+/// Frames (RGBA pixels, delay in 10ms units) of a GIF file and whether it has the infinite-loop extension.
+fn decode_gif(path: &std::path::Path) -> (u16, u16, Vec<(Vec<u8>, u16)>, bool) {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let looped = bytes.windows(11).any(|w| w == b"NETSCAPE2.0");
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = options.read_info(&bytes[..]).unwrap();
+    let (w, h) = (decoder.width(), decoder.height());
+    let mut frames = Vec::new();
+    while let Some(frame) = decoder.read_next_frame().unwrap() {
+        assert_eq!((frame.width, frame.height, frame.left, frame.top), (w, h, 0, 0), "{}: partial frame", path.display());
+        frames.push((frame.buffer.to_vec(), frame.delay));
+    }
+    (w, h, frames, looped)
+}
+
+/// `util fig`: every frame is pixel-identical to solution-finder's (PNG frames or GIF with delay and loop).
+#[test]
+fn fig_images_match() {
+    for case in cases("fig") {
+        let tmp = std::env::temp_dir().join(format!("tf-fig-{}-{}", std::process::id(), case.name));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger"))
+            .current_dir(root())
+            .args(&case.args)
+            .args(["-lp", "/dev/null", "-o"])
+            .arg(tmp.join("fig"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&out.stderr));
+        if case.dir.join("expected.gif").exists() {
+            let java = decode_gif(&case.dir.join("expected.gif"));
+            let rust = decode_gif(&tmp.join("fig.gif"));
+            assert_eq!((java.0, java.1), (rust.0, rust.1), "{}: size", case.name);
+            assert_eq!(java.3, rust.3, "{}: infinite loop", case.name);
+            assert_eq!(java.2.len(), rust.2.len(), "{}: frame count", case.name);
+            for (i, (j, r)) in java.2.iter().zip(&rust.2).enumerate() {
+                assert_eq!(j.1, r.1, "{}: delay of frame {i}", case.name);
+                assert!(j.0 == r.0, "{}: pixels of frame {i}", case.name);
+            }
+        } else {
+            let dirs: Vec<_> = fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+            assert_eq!(dirs.len(), 1, "{}: one output directory", case.name);
+            let mut expected: Vec<_> = fs::read_dir(&case.dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".png")).collect();
+            expected.sort();
+            let mut actual: Vec<_> = fs::read_dir(&dirs[0]).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            actual.sort();
+            // Java names frames `<name>_NNN.png`; the recorded copies keep only `NNN.png`.
+            let actual_numbers: Vec<_> = actual.iter().map(|n| format!("expected_{}", n.rsplit_once('_').unwrap().1)).collect();
+            assert_eq!(expected, actual_numbers, "{}: frame files", case.name);
+            for (e, a) in expected.iter().zip(&actual) {
+                let java = decode_png(&case.dir.join(e));
+                let rust = decode_png(&dirs[0].join(a));
+                assert_eq!((java.0, java.1), (rust.0, rust.1), "{}: size of {e}", case.name);
+                assert!(java.2 == rust.2, "{}: pixels of {e}", case.name);
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

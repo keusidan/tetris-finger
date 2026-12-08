@@ -15,6 +15,7 @@
 | `ren` (`combo`) | REN が続く置き方 | REN 数ごとの手順まで一致 |
 | `lut` | 4 ライン PC の表の作成・確認 | （独自） |
 | `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | どちらも標準出力が**行単位で完全一致**（`tests/compat`、`util seq` は 20 ケース、`util fumen` は 9 ケース） |
+| `util fig` | テト譜を GIF / PNG に変換（ネクスト・ホールド・テーマ・ページ範囲） | 全フレームの**ピクセルが一致**（21 ケース、`tests/compat`） |
 | `verify kicks` | キックのテスト用テト譜 | 標準出力が完全一致（`srs`・`nokick90/180`・`@ファイル`） |
 
 ## 使い方
@@ -87,7 +88,7 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
 
 ### 実装していないもの・違い
 
-* 未実装: `util fig`（画像出力）、`verify` は `verify kicks` のみ。`path` は solution-finder の既定の出力形式（HTML）ではなくテト譜テキストが既定です（`-f html` で HTML、`-f link` でリンク）
+* 未実装: `verify` は `verify kicks` のみ。`path` は solution-finder の既定の出力形式（HTML）ではなくテト譜テキストが既定です（`-f html` で HTML、`-f link` でリンク）
 * **`path -L`（出力レイヤー）は速度優先で省略しています。** solution-finder の既定は minimal も出力しますが、
   この実装の既定は unique のみです（`--max-layer 2` を明示したときだけ `*_minimal.txt` を出力）。
   `--max-layer 2` の既定（`-so yes`）は solution-finder と 5 fixture で一致を確認。
@@ -150,6 +151,13 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
   （出力される**集合**は一致）。`util seq` のエラー時の終了コードは Java が 0、こちらは 1 です
 * `util fumen` は `?` の折り返し（Java は 47 文字ごと、末尾が区切りに当たるときも `?` を付ける）、コメントのエスケープ（空白を `%20` にしない）、
   `filter` の高さの変換（ライン消去の鍵 `OperationTransform` の方式）とページごとのコメントを合わせ、出力が**1 文字単位で一致**します
+* `util fig` は solution-finder の描画（平らなブロック・`theme/<名前>.properties`・`#Q=` のネクスト/ホールド枠・`-f basic/right/no`・`-n`・`-l`・`-s/-e`・`-d`・`-L`・`-F gif/png`）を
+  移植し、PNG・GIF とも全ページのピクセルが一致します（Java 出力との比較は `tests/compat`、GIF は遅延・ループ指定まで）。
+  エンコーダは `gif` / `png` クレートです。テーマ（`default` / `four` / `fumen` / `mipi`）は実行ファイルに内蔵し、
+  作業ディレクトリに `theme/<名前>.properties` があればそちらを優先します（solution-finder と同じ置き場）。
+  **差が残る点**: `-l` が 24 を超えると Java は配列外参照で異常終了しますが、こちらは空行として描画します。
+  PNG の出力先ディレクトリ名（`yyyyMMdd_HHmmss`）は UTC です（Java は JVM のタイムゾーン）。`-o` に親ディレクトリがないとき（`-o fig.png`）、
+  Java は例外になりますがこちらはカレントディレクトリに出力します。GIF の圧縮バイト列は同一ではありません（デコード結果が同一）
 * `setup` の `-fo csv` の「使用ミノ」は solution-finder では探索の内部順（局所探索の発見順）のため、こちらは別の並びで出します（同じミノの集合）
 * `spin` の比較は solution-finder の出力をフィールドの形（テト譜をデコードした結果）で集合にして行っています。
   ミノの並び順や解の並びは比較していません。上記のほか、ランダムな地形・ミノ・オプション 22 ケース（`-c 1`・`-fb 1`・`-f none` を含む）でも一致しました。それ以外のフィールド・パターンは未検証です
@@ -225,7 +233,7 @@ SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py spin_ seq_ # 接�
 ```
 
 現在のケース: `spin`（CSV・`--csv-java`・HTML の節を 15 ケース）、`ren`（12）、`path`（HTML・unique/minimal を `-so yes/no` の 10 ケース）、
-`percent`（8）、`setup`（8）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`verify kicks`（5）。
+`percent`（8）、`setup`（8）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`util fig`（21: PNG 17・GIF 4）、`verify kicks`（5）。
 
 ### 差分テスト（ランダム）
 
