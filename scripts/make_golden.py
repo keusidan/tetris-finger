@@ -191,6 +191,18 @@ def main(select):
                   {"expected.csv": (["-fo", "csv"], ".csv"), "expected.html": ([], ".html")}))
     # --- ren ---
     ren = [("ren_docs", "v115@VgF8DeF8DeF8DeF8DeF8DeF8DeF8DeI8KeAgH", "TOLJISZ", [])]
+    random_ren = [
+        ('v115@zgA8AeC8AeA8AeA8BeA8AeC8AeA8BeA8AeD8AeB8Ae?H8GeB8AeA8KeAOJ', 'TZLSOSZ', []),
+        ('v115@qgC8AeB8CeB8AeB8AeA8BeA8AeB8AeD8AeA8AeA8Ae?G8AeA8CeA8AeE8AeA8CeC8JeAOJ', 'SJJOSOO', ['-d', 'softdrop']),
+        ('v115@qgE8AeA8AeA8AeA8AeD8AeJ8AeA8AeA8CeB8AeA8Ae?C8AeF8AeA8AeB8BeC8JeAOJ', 'LLJOJTII', ['-d', 'softdrop']),
+        ('v115@/gB8AeF8BeA8AeH8AeM8AeB8JeAOJ', 'SSSISOSJ', ['-d', 'softdrop']),
+        ('v115@pgA8AeB8AeB8AeD8AeD8BeC8AeA8AeF8BeC8AeI8Be?B8BeB8AeC8AeA8JeAOJ', 'OSLLT', ['-d', 'harddrop']),
+        ('v115@KhA8AeB8BeC8AeB8BeB8AeC8BeE8JeAOJ', 'JSIIZI', ['-d', 'softdrop']),
+        ('v115@/gG8AeB8AeD8AeA8AeF8AeG8AeE8JeAOJ', 'ZSISSSOT', []),
+        ('v115@pgE8AeA8AeH8AeE8AeA8AeB8AeB8AeA8AeC8AeK8Ae?C8AeC8AeA8AeA8JeAOJ', 'LITLJOO', ['-d', 'softdrop']),
+        ('v115@pgE8AeA8AeH8AeE8AeA8AeB8AeB8AeA8AeC8AeK8Ae?C8AeC8AeA8AeA8JeAOJ', 'LITLJOO', ['-H', 'avoid']),
+    ]
+    ren += [(f"ren_random{i}", t, p, e) for i, (t, p, e) in enumerate(random_ren)]
     for name, t, p, extra in ren:
         cases.append((name, "ren", ["ren", "-t", t, "-p", p] + extra, {"expected.html": ([], ".html")}))
     # --- path (html) ---
