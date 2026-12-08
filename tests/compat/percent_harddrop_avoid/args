@@ -1,0 +1,9 @@
+percent
+-fp
+tests/fixtures/harddrop_avoid/field.txt
+-pp
+tests/fixtures/harddrop_avoid/patterns.txt
+-H
+avoid
+-d
+harddrop

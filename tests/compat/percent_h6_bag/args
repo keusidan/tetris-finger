@@ -1,0 +1,7 @@
+percent
+-fp
+tests/fixtures/h6_bag/field.txt
+-pp
+tests/fixtures/h6_bag/patterns.txt
+-fc
+50

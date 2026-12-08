@@ -1,0 +1,178 @@
+# Initialize / User-defined
+Max clear lines: 4
+Using hold: avoid
+Kicks: srs
+Drop: harddrop
+Searching patterns:
+  J,*p7
+
+# Enumerate pieces
+Piece pop count = 7
+
+####################################################################
+WARNING: Inputted pieces is more than 'necessary blocks'.
+         Because reduce unnecessary pieces,
+         there is a possibility of getting no expected percentages.
+####################################################################
+
+Searching pattern size (duplicate) = 5040
+Searching pattern size ( no dup. ) = 5040
+
+# Output
+success = 7.88% (397/5040)
+
+Success pattern tree [Head 3 pieces]:
+∟ J -> 7.88 %
+  ∟ JT -> 3.19 %
+    ∟ JTI -> 0.00 %
+    ∟ JTL -> 6.67 %
+    ∟ JTJ -> 0.00 %
+    ∟ JTS -> 4.17 %
+    ∟ JTZ -> 4.17 %
+    ∟ JTO -> 4.17 %
+  ∟ JI -> 0.00 %
+    ∟ JIT -> 0.00 %
+    ∟ JIL -> 0.00 %
+    ∟ JIJ -> 0.00 %
+    ∟ JIS -> 0.00 %
+    ∟ JIZ -> 0.00 %
+    ∟ JIO -> 0.00 %
+  ∟ JL -> 15.56 %
+    ∟ JLT -> 6.67 %
+    ∟ JLI -> 10.00 %
+    ∟ JLJ -> 15.00 %
+    ∟ JLS -> 10.83 %
+    ∟ JLZ -> 33.33 %
+    ∟ JLO -> 17.50 %
+  ∟ JJ -> 5.28 %
+    ∟ JJT -> 0.00 %
+    ∟ JJI -> 0.00 %
+    ∟ JJL -> 15.00 %
+    ∟ JJS -> 4.17 %
+    ∟ JJZ -> 6.67 %
+    ∟ JJO -> 5.83 %
+  ∟ JS -> 8.33 %
+    ∟ JST -> 4.17 %
+    ∟ JSI -> 0.00 %
+    ∟ JSL -> 10.83 %
+    ∟ JSJ -> 9.17 %
+    ∟ JSZ -> 12.50 %
+    ∟ JSO -> 13.33 %
+  ∟ JZ -> 10.28 %
+    ∟ JZT -> 4.17 %
+    ∟ JZI -> 0.00 %
+    ∟ JZL -> 19.17 %
+    ∟ JZJ -> 20.00 %
+    ∟ JZS -> 5.83 %
+    ∟ JZO -> 12.50 %
+  ∟ JO -> 12.50 %
+    ∟ JOT -> 2.50 %
+    ∟ JOI -> 10.00 %
+    ∟ JOL -> 18.33 %
+    ∟ JOJ -> 5.83 %
+    ∟ JOS -> 25.83 %
+    ∟ JOZ -> 12.50 %
+
+-------------------
+Fail pattern (max. 100)
+[J, L, O, T, Z, I, S]
+[J, Z, J, S, O, I, T]
+[J, O, S, I, L, Z, J]
+[J, T, L, O, J, I, Z]
+[J, J, O, T, Z, I, S]
+[J, L, Z, J, S, O, I]
+[J, S, L, J, T, I, Z]
+[J, T, S, L, O, I, J]
+[J, S, I, O, L, J, T]
+[J, Z, S, O, L, I, J]
+[J, Z, I, O, L, J, T]
+[J, O, L, J, T, I, Z]
+[J, T, Z, O, L, I, J]
+[J, O, Z, J, I, L, S]
+[J, S, L, O, J, I, Z]
+[J, T, O, J, I, L, S]
+[J, J, Z, I, T, S, L]
+[J, J, I, L, Z, T, S]
+[J, T, Z, S, L, I, O]
+[J, I, S, T, L, O, J]
+[J, S, J, Z, T, I, L]
+[J, J, L, O, I, T, S]
+[J, L, I, T, J, O, Z]
+[J, Z, L, O, I, T, S]
+[J, O, I, L, Z, T, S]
+[J, J, Z, S, L, I, O]
+[J, O, Z, I, T, S, L]
+[J, J, T, I, L, S, O]
+[J, S, I, L, O, J, T]
+[J, S, I, T, J, O, Z]
+[J, I, O, J, L, Z, T]
+[J, Z, S, L, O, I, J]
+[J, T, O, I, L, Z, J]
+[J, O, J, Z, T, I, L]
+[J, Z, I, L, O, J, T]
+[J, L, S, T, Z, J, I]
+[J, T, Z, L, O, I, J]
+[J, Z, O, J, I, L, S]
+[J, I, L, T, J, O, Z]
+[J, T, Z, L, I, J, S]
+[J, L, T, O, Z, S, J]
+[J, Z, T, I, L, S, O]
+[J, Z, S, T, L, O, J]
+[J, S, O, J, L, Z, T]
+[J, J, L, S, Z, T, I]
+[J, I, T, O, Z, S, J]
+[J, L, Z, S, O, I, T]
+[J, S, O, I, L, Z, J]
+[J, L, J, O, I, T, S]
+[J, J, Z, S, O, I, T]
+[J, J, O, I, T, S, L]
+[J, I, Z, T, L, O, J]
+[J, J, S, Z, T, I, L]
+[J, J, I, Z, L, S, T]
+[J, O, S, T, Z, J, I]
+[J, L, S, J, T, I, Z]
+[J, T, O, L, J, S, Z]
+[J, O, Z, L, I, J, S]
+[J, T, S, I, O, L, J]
+[J, O, L, S, Z, T, I]
+[J, Z, O, I, T, S, L]
+[J, I, S, J, O, L, T]
+[J, S, L, T, J, O, Z]
+[J, J, L, T, I, Z, S]
+[J, O, S, Z, T, I, L]
+[J, O, I, Z, L, S, T]
+[J, Z, J, O, I, T, S]
+[J, I, J, L, Z, T, S]
+[J, T, I, O, Z, S, J]
+[J, S, Z, T, L, O, J]
+[J, L, J, S, Z, T, I]
+[J, L, S, O, J, I, Z]
+[J, I, O, L, J, S, Z]
+[J, T, S, O, J, I, Z]
+[J, T, O, L, I, J, S]
+[J, O, S, J, T, I, Z]
+[J, O, L, T, I, Z, S]
+[J, Z, S, J, O, L, T]
+[J, L, J, T, I, Z, S]
+[J, L, I, O, Z, S, J]
+[J, Z, S, I, O, L, J]
+[J, I, S, O, L, J, T]
+[J, T, Z, I, O, L, J]
+[J, O, J, S, Z, T, I]
+[J, O, J, L, Z, T, S]
+[J, J, T, Z, L, I, O]
+[J, L, I, S, O, T, J]
+[J, I, Z, J, O, L, T]
+[J, I, T, Z, J, S, L]
+[J, Z, O, L, I, J, S]
+[J, O, J, T, I, Z, S]
+[J, L, O, T, Z, J, I]
+[J, T, L, O, Z, S, J]
+[J, Z, I, S, O, T, J]
+[J, S, T, Z, L, I, O]
+[J, Z, S, O, L, J, T]
+[J, S, L, I, T, J, Z]
+[J, J, I, S, L, Z, T]
+[J, I, L, O, Z, S, J]
+[J, S, Z, J, O, L, T]
+

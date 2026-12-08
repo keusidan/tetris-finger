@@ -1,0 +1,80 @@
+# Initialize / User-defined
+Max clear lines: 6
+Using hold: use
+Kicks: srs
+Drop: softdrop
+Searching patterns:
+  SO,*p7
+
+# Enumerate pieces
+Piece pop count = 9
+Searching pattern size (duplicate) = 5040
+Searching pattern size ( no dup. ) = 5040
+
+# Output
+success = 76.67% (3864/5040)
+
+Success pattern tree [Head 3 pieces]:
+∟ S -> 76.67 %
+  ∟ SO -> 76.67 %
+    ∟ SOT -> 100.00 %
+    ∟ SOI -> 76.67 %
+    ∟ SOL -> 78.33 %
+    ∟ SOJ -> 70.00 %
+    ∟ SOS -> 65.00 %
+    ∟ SOZ -> 75.00 %
+    ∟ SOO -> 71.67 %
+
+-------------------
+Fail pattern (max. 50)
+[S, O, O, S, L, Z, I, J, T]
+[S, O, Z, O, L, J, S, I, T]
+[S, O, J, O, L, I, S, Z, T]
+[S, O, J, O, I, S, L, T, Z]
+[S, O, I, L, Z, J, O, S, T]
+[S, O, I, O, S, Z, L, J, T]
+[S, O, O, S, J, I, Z, L, T]
+[S, O, J, L, O, I, S, Z, T]
+[S, O, O, S, I, L, Z, J, T]
+[S, O, I, S, Z, L, J, O, T]
+[S, O, O, Z, S, J, L, T, I]
+[S, O, L, Z, J, S, O, I, T]
+[S, O, I, L, J, S, O, Z, T]
+[S, O, Z, L, O, J, S, I, T]
+[S, O, I, Z, O, S, L, T, J]
+[S, O, J, O, Z, L, S, T, I]
+[S, O, L, S, I, Z, J, O, T]
+[S, O, Z, I, L, O, S, J, T]
+[S, O, O, L, J, I, S, T, Z]
+[S, O, J, I, S, L, T, O, Z]
+[S, O, O, J, S, Z, I, L, T]
+[S, O, I, S, Z, L, O, T, J]
+[S, O, J, I, O, L, S, Z, T]
+[S, O, S, J, I, O, L, T, Z]
+[S, O, O, L, I, S, Z, J, T]
+[S, O, Z, S, O, L, I, J, T]
+[S, O, I, S, O, Z, L, T, J]
+[S, O, I, Z, S, O, L, J, T]
+[S, O, S, J, O, L, I, Z, T]
+[S, O, O, J, L, S, T, I, Z]
+[S, O, L, S, J, Z, O, I, T]
+[S, O, O, S, I, J, L, Z, T]
+[S, O, I, S, Z, J, O, L, T]
+[S, O, J, S, L, T, O, I, Z]
+[S, O, Z, O, S, L, I, T, J]
+[S, O, I, J, L, O, S, T, Z]
+[S, O, O, S, L, J, T, I, Z]
+[S, O, O, S, Z, T, L, I, J]
+[S, O, L, O, I, Z, J, S, T]
+[S, O, O, Z, J, I, L, S, T]
+[S, O, Z, L, O, S, I, J, T]
+[S, O, O, J, I, S, L, Z, T]
+[S, O, S, I, J, L, Z, O, T]
+[S, O, O, I, J, S, Z, L, T]
+[S, O, I, O, Z, L, J, S, T]
+[S, O, L, O, Z, J, S, T, I]
+[S, O, Z, J, L, O, S, I, T]
+[S, O, I, J, Z, S, O, L, T]
+[S, O, J, L, Z, O, S, T, I]
+[S, O, L, Z, I, O, J, S, T]
+

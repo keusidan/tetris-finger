@@ -253,3 +253,24 @@ fn util_seq_stdout_matches() {
         assert_eq!(j, r, "{}: stdout differs", case.name);
     }
 }
+
+/// `percent`: settings, piece enumeration and results (rate, success tree, failed patterns in solution-finder's order).
+#[test]
+fn percent_output_matches() {
+    for case in cases("percent") {
+        let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger"))
+            .current_dir(root())
+            .args(&case.args)
+            .args(["-lp", if cfg!(windows) { "NUL" } else { "/dev/null" }])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let cut = |a: &str, b: &str| text[text.find(a).unwrap()..text.find(b).unwrap()].to_owned();
+        let section = cut("# Initialize / User-defined", "# Initialize / System") + &cut("# Enumerate pieces", "# Search") + &cut("# Output", "# Finalize");
+        // The JVM prints the tree glyph as `?` when its locale is not UTF-8: compare with either.
+        let rust: Vec<String> = section.lines().map(|l| l.replace('∟', "?")).collect();
+        let java: Vec<String> = case.expected("expected.txt").lines().map(|l| l.replace('∟', "?")).collect();
+        assert_eq!(java, rust, "{}", case.name);
+    }
+}

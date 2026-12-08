@@ -1,0 +1,25 @@
+# Initialize / User-defined
+Max clear lines: 4
+Using hold: use
+Kicks: srs
+Drop: softdrop
+Searching patterns:
+  LJITZSTSJZ
+
+# Enumerate pieces
+Piece pop count = 10
+Searching pattern size (duplicate) = 1
+Searching pattern size ( no dup. ) = 1
+
+# Output
+success = 100.00% (1/1)
+
+Success pattern tree [Head 3 pieces]:
+∟ L -> 100.00 %
+  ∟ LJ -> 100.00 %
+    ∟ LJI -> 100.00 %
+
+-------------------
+Fail pattern (max. 100)
+nothing
+

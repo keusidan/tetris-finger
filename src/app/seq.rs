@@ -190,21 +190,43 @@ fn all_permutations(items: &[Piece]) -> Vec<Vec<Piece>> {
     out
 }
 
-/// Every sequence of the pattern in solution-finder's order (`PermutationIterable` per element,
-/// elements nested left to right).
-fn expand(pattern: &Pattern) -> Vec<Vec<Piece>> {
-    let per_element: Vec<Vec<Vec<Piece>>> = pattern
+/// Options of each element in solution-finder's order (`PermutationIterable` per element).
+fn element_options(pattern: &Pattern) -> Vec<Vec<Vec<Piece>>> {
+    pattern
         .elements
         .iter()
         .map(|e| {
             let items: Vec<Piece> = Piece::ALL.iter().copied().filter(|p| e.set & (1 << p.index()) != 0).collect();
             combinations(&items, e.count as usize).iter().flat_map(|c| all_permutations(c)).collect()
         })
-        .collect();
-    let mut out = vec![Vec::new()];
-    for options in &per_element {
-        out = out.iter().flat_map(|prefix| options.iter().map(move |o| prefix.iter().chain(o).copied().collect())).collect();
+        .collect()
+}
+
+/// Number of sequences `for_each_sequence` visits (duplicates included).
+pub fn sequence_count(pattern: &Pattern) -> u128 {
+    element_options(pattern).iter().map(|o| o.len() as u128).product()
+}
+
+/// Visits every sequence of the pattern in solution-finder's order (elements nested left to right).
+pub fn for_each_sequence(pattern: &Pattern, mut f: impl FnMut(&[Piece])) {
+    fn go(options: &[Vec<Vec<Piece>>], index: usize, buf: &mut Vec<Piece>, f: &mut dyn FnMut(&[Piece])) {
+        if index == options.len() {
+            f(buf);
+            return;
+        }
+        for option in &options[index] {
+            let len = buf.len();
+            buf.extend_from_slice(option);
+            go(options, index + 1, buf, f);
+            buf.truncate(len);
+        }
     }
+    go(&element_options(pattern), 0, &mut Vec::new(), &mut f);
+}
+
+fn expand(pattern: &Pattern) -> Vec<Vec<Piece>> {
+    let mut out = Vec::new();
+    for_each_sequence(pattern, |s| out.push(s.to_vec()));
     out
 }
 

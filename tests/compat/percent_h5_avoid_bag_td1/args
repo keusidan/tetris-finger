@@ -1,0 +1,11 @@
+percent
+-fp
+tests/fixtures/h5_avoid_bag/field.txt
+-pp
+tests/fixtures/h5_avoid_bag/patterns.txt
+-H
+avoid
+-td
+1
+-fc
+20

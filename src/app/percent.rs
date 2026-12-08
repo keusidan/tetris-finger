@@ -1,6 +1,8 @@
 //! `percent`: perfect-clear success rate over all sequences of the patterns.
 
 use super::common::*;
+use rustc_hash::FxHashSet;
+use tetris_finger::pattern::Pattern;
 use tetris_finger::percent::{self, PercentRequest, PercentResult};
 use tetris_finger::piece::Piece;
 
@@ -47,6 +49,54 @@ fn tree(log: &mut Log, result: &PercentResult, prefix: &mut Vec<Piece>, depth: u
     }
 }
 
+/// Upper bound of enumerated sequences for reproducing solution-finder's failure order.
+const JAVA_ORDER_LIMIT: u128 = 6_000_000;
+
+/// solution-finder lists failures in the iteration order of a `HashSet<LongPieces>` filled while
+/// enumerating the patterns. Reproduced here: bucket of the spread hash in the final table, ties in
+/// insertion order. (Not reproduced: Java's tree bins for 8+ collisions in one bucket.)
+/// Returns `None` when the patterns are too large to enumerate.
+fn java_order_failures(patterns: &[Pattern], result: &PercentResult, limit: usize) -> Option<Vec<Vec<Piece>>> {
+    if patterns.iter().map(super::seq::sequence_count).sum::<u128>() > JAVA_ORDER_LIMIT {
+        return None;
+    }
+    let pop = result.pop_count;
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut entries: Vec<(u64, Vec<Piece>)> = Vec::new();
+    for pattern in patterns {
+        super::seq::for_each_sequence(pattern, |s| {
+            let s = &s[..pop.min(s.len())];
+            let key = s.iter().rev().fold(0u64, |acc, p| acc * 7 + p.index() as u64);
+            if seen.insert(key) {
+                entries.push((key, s.to_vec()));
+            }
+        });
+    }
+    let mut capacity = 16usize;
+    while entries.len() > capacity / 4 * 3 {
+        capacity *= 2;
+    }
+    let bucket = |key: u64| {
+        let h = (key ^ (key >> 32)) as u32;
+        ((h ^ (h >> 16)) as usize) & (capacity - 1)
+    };
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| (bucket(entries[i].0), i));
+    let mut out = Vec::new();
+    for i in order {
+        if out.len() >= limit {
+            break;
+        }
+        let seq = &entries[i].1;
+        let (q, offset) = percent::prefix_position(&result.dfa, seq)?;
+        let _ = q;
+        if !result.success.get(offset) {
+            out.push(seq.clone());
+        }
+    }
+    Some(out)
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut opts = Opts::parse(SPEC, args)?;
     if opts.has("help") {
@@ -63,11 +113,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let patterns = load_patterns(&opts)?;
     let hold = use_hold(&opts)?;
     let movement = load_movement(&opts)?;
-    let tree_depth = opts.int("tree-depth")?.unwrap_or(3).max(0) as usize;
-    let failed_count = match opts.int("failed-count")?.unwrap_or(100) {
-        n if n < 0 => usize::MAX,
-        n => n as usize,
-    };
+    let tree_depth = opts.int("tree-depth")?.unwrap_or(3);
+    let failed_count = opts.int("failed-count")?.unwrap_or(100);
 
     log.out("# Setup Field");
     log.out(field.to_text().trim_end());
@@ -99,6 +146,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out("");
     log.out("# Enumerate pieces");
     log.out(format!("Piece pop count = {}", result.pop_count));
+    if request.patterns.first().is_some_and(|p| result.pop_count < p.len()) {
+        log.out("");
+        log.out("####################################################################");
+        log.out("WARNING: Inputted pieces is more than 'necessary blocks'.");
+        log.out("         Because reduce unnecessary pieces,");
+        log.out("         there is a possibility of getting no expected percentages.");
+        log.out("####################################################################");
+        log.out("");
+    }
     log.out(format!("Searching pattern size (duplicate) = {}", result.dfa.count_with_duplicates));
     log.out(format!("Searching pattern size ( no dup. ) = {}", result.total()));
     log.out("");
@@ -111,20 +167,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let rate = if total == 0 { 0.0 } else { ok as f64 * 100.0 / total as f64 };
     log.out(format!("success = {rate:.2}% ({ok}/{total})"));
     log.out("");
-    if tree_depth > 0 {
-        log.out(format!("Success pattern tree [Head {tree_depth} pieces]:"));
+    // Like solution-finder: the depth is capped by the pieces of the patterns; a negative depth is unlimited.
+    let pieces_depth = request.patterns.first().map_or(0, |p| p.len()) as i64;
+    let tree_depth = if pieces_depth < tree_depth { pieces_depth } else { tree_depth };
+    log.out(format!("Success pattern tree [Head {tree_depth} pieces]:"));
+    let roots = Piece::ALL.iter().filter(|&&p| result.prefix_rate(&[p]).is_some_and(|(_, t)| t > 0)).count();
+    if roots > 1 {
         log.out(format!("* -> {rate:.2} %"));
-        tree(&mut log, &result, &mut Vec::new(), tree_depth);
-        log.out("");
     }
+    tree(&mut log, &result, &mut Vec::new(), if tree_depth < 0 { usize::MAX } else { tree_depth as usize });
+    log.out("");
     log.out("-------------------");
-    let failures = result.failures(failed_count);
-    log.out(format!(
-        "Fail pattern (max. {})",
-        if failed_count == usize::MAX { "all".to_owned() } else { failed_count.to_string() }
-    ));
-    for f in &failures {
-        log.out(format!("[{}]", f.iter().map(|p| p.name().to_string()).collect::<Vec<_>>().join(", ")));
+    if failed_count != 0 {
+        let limit = if failed_count < 0 { usize::MAX } else { failed_count as usize };
+        let failures = java_order_failures(&request.patterns, &result, limit).unwrap_or_else(|| result.failures(limit));
+        log.out(if failed_count < 0 { "Fail pattern (all)".to_owned() } else { format!("Fail pattern (max. {failed_count})") });
+        for f in &failures {
+            log.out(format!("[{}]", f.iter().map(|p| p.name().to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        if failures.is_empty() {
+            log.out("nothing");
+        }
     }
     log.out("");
     log.out("# Finalize");

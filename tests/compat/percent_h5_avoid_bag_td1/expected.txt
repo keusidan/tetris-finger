@@ -1,0 +1,49 @@
+# Initialize / User-defined
+Max clear lines: 5
+Using hold: avoid
+Kicks: srs
+Drop: softdrop
+Searching patterns:
+  SLZI,*p7
+
+# Enumerate pieces
+Piece pop count = 10
+
+####################################################################
+WARNING: Inputted pieces is more than 'necessary blocks'.
+         Because reduce unnecessary pieces,
+         there is a possibility of getting no expected percentages.
+####################################################################
+
+Searching pattern size (duplicate) = 5040
+Searching pattern size ( no dup. ) = 5040
+
+# Output
+success = 38.37% (1934/5040)
+
+Success pattern tree [Head 1 pieces]:
+∟ S -> 38.37 %
+
+-------------------
+Fail pattern (max. 20)
+[S, L, Z, I, J, L, Z, I, T, S]
+[S, L, Z, I, O, J, S, L, T, Z]
+[S, L, Z, I, Z, J, O, I, T, S]
+[S, L, Z, I, O, J, I, Z, L, S]
+[S, L, Z, I, O, I, S, L, J, Z]
+[S, L, Z, I, Z, S, J, L, I, O]
+[S, L, Z, I, Z, I, S, L, O, J]
+[S, L, Z, I, S, O, Z, I, L, J]
+[S, L, Z, I, T, L, S, O, Z, J]
+[S, L, Z, I, J, Z, S, I, L, O]
+[S, L, Z, I, O, Z, S, L, I, J]
+[S, L, Z, I, I, L, S, J, Z, T]
+[S, L, Z, I, J, S, I, O, Z, L]
+[S, L, Z, I, L, J, I, S, O, Z]
+[S, L, Z, I, Z, S, O, J, I, L]
+[S, L, Z, I, Z, T, O, J, S, I]
+[S, L, Z, I, S, J, L, O, I, T]
+[S, L, Z, I, T, S, O, Z, J, L]
+[S, L, Z, I, T, O, L, J, S, Z]
+[S, L, Z, I, Z, L, I, J, T, O]
+

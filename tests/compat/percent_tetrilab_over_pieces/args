@@ -1,0 +1,11 @@
+percent
+-fp
+tests/fixtures/tetrilab_4line/field.txt
+-pp
+tests/fixtures/tetrilab_4line/patterns.txt
+-p
+LJITZSTSJZOIL
+-fc
+0
+-td
+-1

@@ -69,6 +69,37 @@ def record_stdout(name, args):
     print("recorded", name)
 
 
+PERCENT_CASES = [  # (case name, fixture, extra args)
+    ("h5_avoid_bag", "h5_avoid_bag", ["-H", "avoid"]),
+    ("h5_avoid_bag_td1", "h5_avoid_bag", ["-H", "avoid", "-td", "1", "-fc", "20"]),
+    ("harddrop_avoid", "harddrop_avoid", ["-H", "avoid", "-d", "harddrop"]),
+    ("harddrop_use_td5", "harddrop_avoid", ["-d", "harddrop", "-td", "5", "-fc", "30"]),
+    ("sequence_481", "sequence_481", ["-fc", "-1"]),
+    ("tetrilab_4line", "tetrilab_4line", []),
+    ("h6_bag", "h6_bag", ["-fc", "50"]),
+    ("tetrilab_over_pieces", "tetrilab_4line", ["-p", "LJITZSTSJZOIL", "-fc", "0", "-td", "-1"]),
+]
+
+
+def percent_sections(out):
+    """Deterministic parts of the log: settings, piece enumeration and results (not threads/version/timing)."""
+    cut = lambda a, b: out[out.index(a):out.index(b)]
+    return (cut("# Initialize / User-defined", "# Initialize / System") + cut("# Enumerate pieces", "# Search")
+            + cut("# Output", "# Finalize"))
+
+
+def record_percent(name, args):
+    """percent prints to stdout; the part from '# Output' to '# Finalize' is compared."""
+    d = os.path.join(OUT, name)
+    shutil.rmtree(d, ignore_errors=True)
+    write(os.path.join(d, "args"), "\n".join(args) + "\n")
+    write(os.path.join(d, "kind"), "percent\n")
+    out = stdout_of(args)
+    text = percent_sections(out)
+    write(os.path.join(d, "expected.txt"), text)
+    print("recorded", name)
+
+
 SEQ_CASES = [
     ("pass_basic", ["-p", "*p3"]),
     ("pass_distinct_no", ["-p", "TI,*p2", "-d", "no"]),
@@ -132,6 +163,9 @@ def main(select):
     for name, args in SEQ_CASES:
         if not select or any(f"seq_{name}".startswith(x) for x in select):
             record_stdout(f"seq_{name}", ["util", "seq"] + args)
+    for name, fx, extra in PERCENT_CASES:
+        if not select or any(f"percent_{name}".startswith(x) for x in select):
+            record_percent(f"percent_{name}", ["percent", "-fp", f"tests/fixtures/{fx}/field.txt", "-pp", f"tests/fixtures/{fx}/patterns.txt"] + extra)
     for name, kind, args, outputs in cases:
         if select and not any(name.startswith(s) for s in select):
             continue

@@ -1,0 +1,37 @@
+# Initialize / User-defined
+Max clear lines: 4
+Using hold: use
+Kicks: srs
+Drop: softdrop
+Searching patterns:
+  LJITZSTSJZOIL
+
+# Enumerate pieces
+Piece pop count = 10
+
+####################################################################
+WARNING: Inputted pieces is more than 'necessary blocks'.
+         Because reduce unnecessary pieces,
+         there is a possibility of getting no expected percentages.
+####################################################################
+
+Searching pattern size (duplicate) = 1
+Searching pattern size ( no dup. ) = 1
+
+# Output
+success = 100.00% (1/1)
+
+Success pattern tree [Head -1 pieces]:
+∟ L -> 100.00 %
+  ∟ LJ -> 100.00 %
+    ∟ LJI -> 100.00 %
+      ∟ LJIT -> 100.00 %
+        ∟ LJITZ -> 100.00 %
+          ∟ LJITZS -> 100.00 %
+            ∟ LJITZST -> 100.00 %
+              ∟ LJITZSTS -> 100.00 %
+                ∟ LJITZSTSJ -> 100.00 %
+                  ∟ LJITZSTSJZ -> 100.00 %
+
+-------------------
+
