@@ -208,6 +208,14 @@ def main(select):
     for name, args in SETUP_CASES:
         cases.append((f"setup_{name}", "setup", ["setup"] + args, {"expected.csv": (["-fo", "csv"], ".csv")}))
     fumens = open(os.path.join(OUT, "cover_fumens.txt")).read().split()
+    # A fumen whose first page has a comment (with spaces and non-ASCII text).
+    commented = "v115@zgN8FeD8FeD8CeA8BeD8CeA8Le3LYvAlvs2ACtDfET?or6Alvs2AGtDfETIPSBAPcQBgXHDBwUqRA1dUzB5XHDBw02?AAvhG9tQAAxaBimBThBftBOsBTtB"
+    for mode in ["reduce", "remove-comment"] + [f"filter:{p}" for p in "TILJSZO"]:
+        name = f"fumen_{mode.replace(':', '_')}"
+        if select and not any(name.startswith(x) for x in select):
+            continue
+        m, _, f = mode.partition(":")
+        record_stdout(name, ["util", "fumen", "-t"] + fumens + [commented, "-M", m] + (["-f", f] if f else []))
     for name, extra in COVER_CASES:
         if not select or any(f"cover_{name}".startswith(x) for x in select):
             record_cover(f"cover_{name}", ["cover", "-t"] + fumens + ["-pp", "tests/fixtures/h6_bag/patterns.txt"] + extra)

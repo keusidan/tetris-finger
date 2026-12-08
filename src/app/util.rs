@@ -26,6 +26,80 @@ const FUMEN_SPEC: Spec = &[
 ];
 
 /// All locked pieces of a fumen, on its first page, in original coordinates.
+/// Placements of the pieces that are not filtered out, converted like solution-finder's
+/// `OperationTransform` does: each piece is first expressed by its lowest cell in rows that never
+/// disappear (`y_key`), then moved down by the rows already cleared below it once the filtered
+/// pieces are gone (so lines that no longer clear change the pieces' heights). A piece that
+/// straddles a cleared row keeps solution-finder's result, which is not always where it rests.
+fn filter_placements(pages: &[Page], filtered: &[u8]) -> Result<Vec<(tetris_finger::piece::Placement, String)>, String> {
+    let first = &pages[0];
+    let blank = || {
+        let mut f = first.field.clone();
+        f.rows.resize(64, [EMPTY; WIDTH]);
+        f
+    };
+    // Clears the rows that are full (they stay in `cleared`, indexed by absolute row).
+    fn clear_full(field: &ColorField, rows: &mut Vec<usize>, cleared: &mut [bool; 64]) {
+        rows.retain(|&r| {
+            let full = field.rows[r].iter().all(|&c| c != EMPTY);
+            if full {
+                cleared[r] = true;
+            }
+            !full
+        });
+    }
+    // Pass 1: every piece with its lowest cell and axis offset in absolute rows.
+    let mut field = blank();
+    let mut rows: Vec<usize> = (0..64).collect();
+    let mut cleared = [false; 64];
+    let mut keyed = Vec::new();
+    for page in pages {
+        if !page.lock {
+            continue;
+        }
+        if let Some(op) = page.op {
+            clear_full(&field, &mut rows, &mut cleared);
+            let placement = op.placement();
+            let cells = placement.cells();
+            let lowest = cells.iter().map(|&(_, y)| y).min().ok_or("Piece without cells")?;
+            let absolute_lowest = *rows.get(lowest as usize).ok_or("Piece out of range")?;
+            let y_key = absolute_lowest as i32 + (placement.y as i32 - lowest as i32);
+            for (x, y) in cells {
+                let oy = *rows.get(y as usize).ok_or("Piece out of range")?;
+                field.rows[oy][x as usize] = piece_color(op.piece);
+            }
+            keyed.push((placement, y_key, page.comment.clone()));
+        }
+        if page.rise || page.mirror {
+            break;
+        }
+    }
+    // Pass 2: place the kept pieces again.
+    let mut field = blank();
+    let mut rows: Vec<usize> = (0..64).collect();
+    let mut cleared = [false; 64];
+    let mut kept = Vec::new();
+    for (placement, y_key, comment) in keyed {
+        if filtered.contains(&piece_color(placement.piece)) {
+            continue;
+        }
+        clear_full(&field, &mut rows, &mut cleared);
+        let below = (0..y_key.max(0) as usize).filter(|&r| r < 64 && cleared[r]).count() as i32;
+        let y = y_key - below;
+        if y < 0 {
+            return Err("Piece is inside a cleared line".to_owned());
+        }
+        let mut moved = placement;
+        moved.y = y as i8;
+        for (x, cy) in moved.cells() {
+            let oy = *rows.get(cy as usize).ok_or("Piece out of range")?;
+            field.rows[oy][x as usize] = piece_color(placement.piece);
+        }
+        kept.push((moved, comment));
+    }
+    Ok(kept)
+}
+
 fn reduce(pages: &[Page]) -> Result<Page, String> {
     let first = &pages[0];
     let mut field = first.field.clone();
@@ -105,25 +179,20 @@ fn fumen_util(args: &[String]) -> Result<(), String> {
             "filter" => {
                 let colors = parse_color_names(opts.get("filter").ok_or("Specify --filter")?)?;
                 let reduced_base: ColorField = pages[0].field.clone();
-                let mut kept = Vec::new();
-                for page in &pages {
-                    if !page.lock {
-                        continue;
-                    }
-                    if let Some(op) = page.op
-                        && !colors.contains(&piece_color(op.piece))
-                    {
-                        kept.push(op.placement());
-                    }
-                    if page.rise || page.mirror {
-                        break;
+                let kept = filter_placements(&pages, &colors)?;
+                let placements: Vec<_> = kept.iter().map(|(p, _)| *p).collect();
+                let mut filtered_pages = fumen::pages_from_ops(&reduced_base, &placements, &pages[0].comment);
+                if !kept.is_empty() {
+                    // Each page keeps its own comment, the first kept page's included.
+                    for (page, (_, comment)) in filtered_pages.iter_mut().zip(&kept) {
+                        page.comment = comment.clone();
                     }
                 }
-                fumen::encode(&fumen::pages_from_ops(&reduced_base, &kept, &pages[0].comment))
+                fumen::encode(&filtered_pages)
             }
             other => return Err(format!("Unsupported mode: {other}")),
         };
-        println!("{}", fumen::url(&out));
+        println!("{out}");
     }
     Ok(())
 }

@@ -241,9 +241,9 @@ fn path_html_matches() {
 
 // ---------------------------------------------------------------- stdout commands
 
-/// `util seq` prints one sequence per line in an order the algorithm defines: compare it exactly.
+/// `util seq` / `util fumen` print to stdout in an order the algorithm defines: compare it exactly.
 #[test]
-fn util_seq_stdout_matches() {
+fn util_stdout_matches() {
     for case in cases("stdout") {
         let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger")).current_dir(root()).args(&case.args).output().unwrap();
         assert!(out.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&out.stderr));

@@ -152,7 +152,8 @@ fn js_escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         let v = c as u32;
-        if c.is_ascii_alphanumeric() || "@*_+-./".contains(c) {
+        // solution-finder also leaves the space unescaped (JavaScript's `escape` writes `%20`).
+        if c.is_ascii_alphanumeric() || "@*_+-./ ".contains(c) {
             out.push(c);
         } else if v < 256 {
             out.push_str(&format!("%{v:02X}"));
@@ -367,7 +368,7 @@ pub fn encode(pages: &[Page]) -> String {
                 let coord = (FUMEN_HEIGHT as i32 - y - 1) * 10 + x;
                 (piece_color(op.piece) as u32, rotation_to_fumen(op.rotation), coord.max(0) as u32)
             }
-            None => (0, 0, 22 * 10),
+            None => (0, 0, 0),
         };
         let mut v = if page.lock { 0 } else { 1 };
         v = v * 2 + comment_changed as u32;
