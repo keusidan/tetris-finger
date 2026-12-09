@@ -271,6 +271,19 @@ SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py spin_ seq_ # 接�
 現在のケース: `spin`（CSV・`--csv-java`・HTML の節を 15 ケース）、`ren`（12）、`path`（HTML・unique/minimal を `-so yes/no` の 10 ケース）、
 `percent`（8）、`setup`（8）、`path` の CSV（`pathcsv`、11 ケース）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`util fig`（21: PNG 17・GIF 4。独自スタイルは `tests/fig_styles.rs` の 5 ケース）、`verify kicks`（5）。
 
+### 既知値テスト（Java 不要）
+
+`tests/percent_known.rs` は、Java を実行せずに `percent` の成功率を既知の値と比べます。
+
+* パフェテンプレ 14 ケース（solution-finder 0.502 で公表された値）: 全体の成功率と最初のミノ別の成功率が一致すること
+* 空の盤面からの 1 回目のパフェ（`*p7,*p3`、4 段）: ホールドありで 100%、ホールドなしで 97.27%（後者はこの実装の値を回帰値として固定）。
+  リリースビルドで約 1 分半かかるため `#[ignore]` にしています
+
+```bash
+cargo test --test percent_known                                # テンプレ 14 ケース
+cargo test --release --test percent_known -- --ignored        # 1 回目のパフェ
+```
+
 ### 差分テスト（ランダム）
 
 `scripts/` に solution-finder（Java）との差分テストがあります。
