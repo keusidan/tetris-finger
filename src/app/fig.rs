@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::common::*;
+use super::fig_style;
 use tetris_finger::colorfield::{EMPTY, GRAY, piece_color};
 use tetris_finger::field::WIDTH;
 use tetris_finger::fumen::{self, Page};
@@ -32,6 +33,10 @@ const SPEC: Spec = &[
     ("o", "output", Kind::Value),
     ("lp", "log-path", Kind::Value),
     ("fp", "field-path", Kind::Value),
+    ("S", "style", Kind::Value),
+    ("ts", "tile-size", Kind::Value),
+    ("tr", "transparent", Kind::Value),
+    ("pl", "palette", Kind::Value),
 ];
 
 type Rgb = [u8; 3];
@@ -232,15 +237,17 @@ impl Layout {
 // Raster image
 // ---------------------------------------------------------------------------------------------
 
-struct Image {
-    w: i32,
-    h: i32,
-    rgb: Vec<u8>,
+pub(super) struct Image {
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) rgb: Vec<u8>,
+    /// Per-pixel alpha; `None` for the opaque images of the solution-finder style.
+    pub(super) alpha: Option<Vec<u8>>,
 }
 
 impl Image {
     fn new(w: i32, h: i32) -> Image {
-        Image { w, h, rgb: vec![0; (w * h * 3) as usize] }
+        Image { w, h, rgb: vec![0; (w * h * 3) as usize], alpha: None }
     }
 
     fn fill_rect(&mut self, r: Rect, c: Rgb) {
@@ -463,8 +470,18 @@ fn write_gif(path: &Path, frames: &[Image], delay: u16, infinite: bool) -> Resul
     for img in frames {
         let mut palette: Vec<u8> = Vec::new();
         let mut indices = Vec::with_capacity((img.w * img.h) as usize);
-        for px in img.rgb.chunks_exact(3) {
-            let at = palette.chunks_exact(3).position(|c| c == px);
+        let mut transparent = None;
+        for (n, px) in img.rgb.chunks_exact(3).enumerate() {
+            // Pixels that are mostly transparent share one palette entry marked transparent.
+            if img.alpha.as_ref().is_some_and(|a| a[n] < 128) {
+                let index = *transparent.get_or_insert_with(|| {
+                    palette.extend_from_slice(&[0, 0, 0]);
+                    (palette.len() / 3 - 1) as u8
+                });
+                indices.push(index);
+                continue;
+            }
+            let at = palette.chunks_exact(3).enumerate().position(|(i, c)| c == px && transparent != Some(i as u8));
             let index = match at {
                 Some(i) => i,
                 None => {
@@ -477,7 +494,7 @@ fn write_gif(path: &Path, frames: &[Image], delay: u16, infinite: bool) -> Resul
             };
             indices.push(index as u8);
         }
-        let mut frame = gif::Frame { width: w, height: h, delay, palette: Some(palette), buffer: indices.into(), ..gif::Frame::default() };
+        let mut frame = gif::Frame { width: w, height: h, delay, palette: Some(palette), buffer: indices.into(), transparent, ..gif::Frame::default() };
         frame.dispose = gif::DisposalMethod::Keep;
         encoder.write_frame(&frame).map_err(|e| e.to_string())?;
     }
@@ -487,10 +504,19 @@ fn write_gif(path: &Path, frames: &[Image], delay: u16, infinite: bool) -> Resul
 fn write_png(path: &Path, img: &Image) -> Result<(), String> {
     let file = fs::File::create(path).map_err(|e| format!("Failed to output file {}: {e}", path.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), img.w as u32, img.h as u32);
-    encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
+    let data: Vec<u8> = match &img.alpha {
+        Some(alpha) => {
+            encoder.set_color(png::ColorType::Rgba);
+            img.rgb.chunks_exact(3).zip(alpha).flat_map(|(c, &a)| [c[0], c[1], c[2], a]).collect()
+        }
+        None => {
+            encoder.set_color(png::ColorType::Rgb);
+            img.rgb.clone()
+        }
+    };
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(&img.rgb).map_err(|e| e.to_string())
+    writer.write_image_data(&data).map_err(|e| e.to_string())
 }
 
 /// `yyyyMMdd_HHmmss` of the current time (UTC).
@@ -554,6 +580,22 @@ pub fn fig(args: &[String]) -> Result<(), String> {
         None | Some("gif") => false,
         Some("png") => true,
         Some(other) => return Err(format!("Unsupported format: format={other}")),
+    };
+    let style = match opts.get("style").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("sfinder") => None,
+        Some("flat") => Some(fig_style::Style::Flat),
+        Some("shadow") => Some(fig_style::Style::Shadow),
+        Some(other) => return Err(format!("Unsupported style: style={other} (sfinder, flat, shadow)")),
+    };
+    let tile = int_option(&opts, "tile-size")?.unwrap_or(if style == Some(fig_style::Style::Shadow) { 20 } else { 22 });
+    if tile <= 0 {
+        return Err(format!("Tile size should be positive: tile-size={tile}"));
+    }
+    let transparent = bool_option(&opts, "transparent")?.unwrap_or(false);
+    let dark = match opts.get("palette").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("light") => false,
+        Some("dark") => true,
+        Some(other) => return Err(format!("Unsupported palette: palette={other} (light, dark)")),
     };
     let line = int_option(&opts, "line")?;
     if line == Some(0) {
@@ -640,13 +682,21 @@ pub fn fig(args: &[String]) -> Result<(), String> {
     log.out("  -> Stopwatch start");
     let started = Instant::now();
 
-    let theme = Theme::load(theme_name)?;
-    let mut bag = create_bag(&comments, &pages, start_index, using)?;
-    if comments[start_index + 1..end].iter().any(|c| c.starts_with("#Q=")) {
-        log.out("#### WARNING: Contains Quiz in tetfu after start page. ignored");
-    }
-    let painter = Painter { theme: &theme, layout: Layout { frame, height_block: height }, with_hold, next_count };
-    let frames = using.iter().map(|page| painter.frame(page, &mut bag)).collect::<Result<Vec<_>, _>>()?;
+    let frames = match style {
+        Some(style) => {
+            log.out(format!("  -> Style = {style:?} (next / hold / theme / frame options are not used)"));
+            fig_style::render(using, fig_style::Options { style, tile, transparent, dark, rows: line.filter(|&l| l > 0) })
+        }
+        None => {
+            let theme = Theme::load(theme_name)?;
+            let mut bag = create_bag(&comments, &pages, start_index, using)?;
+            if comments[start_index + 1..end].iter().any(|c| c.starts_with("#Q=")) {
+                log.out("#### WARNING: Contains Quiz in tetfu after start page. ignored");
+            }
+            let painter = Painter { theme: &theme, layout: Layout { frame, height_block: height }, with_hold, next_count };
+            using.iter().map(|page| painter.frame(page, &mut bag)).collect::<Result<Vec<_>, _>>()?
+        }
+    };
 
     if png {
         let origin = Path::new(&output);

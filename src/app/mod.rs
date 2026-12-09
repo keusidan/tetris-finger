@@ -3,6 +3,7 @@
 pub mod common;
 pub mod cover;
 pub mod fig;
+pub mod fig_style;
 pub mod lut;
 pub mod path;
 pub mod path_csv;

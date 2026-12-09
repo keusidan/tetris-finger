@@ -161,6 +161,11 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
   **差が残る点**: `-l` が 24 を超えると Java は配列外参照で異常終了しますが、こちらは空行として描画します。
   PNG の出力先ディレクトリ名（`yyyyMMdd_HHmmss`）は UTC です（Java は JVM のタイムゾーン）。`-o` に親ディレクトリがないとき（`-o fig.png`）、
   Java は例外になりますがこちらはカレントディレクトリに出力します。GIF の圧縮バイト列は同一ではありません（デコード結果が同一）
+  **独自の見た目**（solution-finder にはなく、ピクセル比較の対象外）: `-S, --style flat|shadow`（既定は `sfinder` = 上記の描画）。
+  `flat` は盤面だけの画像（10 列、ブロックの上辺に明るい帯、薄い背景。タイルは既定 22px）、`shadow` は半透明の影・1 タイルの余白・
+  ライン消去中の行の別色つき（タイルは既定 20px、`-pl, --palette light|dark`）です。共通で `-ts, --tile-size`（px）、`-tr, --transparent yes`（背景を透明に。
+  PNG は RGBA、GIF は透明色つき）、`-l`（行数）、`-s/-e/-d/-L/-F` が使えます。この 2 つの見た目では `-n` / `-H` / `-f` / `-c`（ネクスト・ホールド・枠・テーマ）は使いません。
+  **ページのコメントは描画しません**（フォント描画を持たないため省略）。テストは `tests/fig_styles.rs`（画像サイズ・各マスの中心色・影・透明・GIF の透明色、5 ケース）
 * `path -f csv`: 4 つのキー（`none` / `solution` / `pattern` / `use`）を solution-finder と 5 つの地形で比較し、行の集合が一致することを確認しました
   （`tests/compat` の `pathcsv_*` 11 ケース）。**差が残る点**: `-k none` の minimal は同じ性能の解のうちどれを残すかが違うことがあります。
   `solution` / `pattern` / `use` は `-L` を無視します。`-o -`（標準出力）ではログが CSV に混ざります。行の並びは Java の並列出力の順ではありません
@@ -241,7 +246,7 @@ SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py spin_ seq_ # 接�
 ```
 
 現在のケース: `spin`（CSV・`--csv-java`・HTML の節を 15 ケース）、`ren`（12）、`path`（HTML・unique/minimal を `-so yes/no` の 10 ケース）、
-`percent`（8）、`setup`（8）、`path` の CSV（`pathcsv`、11 ケース）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`util fig`（21: PNG 17・GIF 4）、`verify kicks`（5）。
+`percent`（8）、`setup`（8）、`path` の CSV（`pathcsv`、11 ケース）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`util fig`（21: PNG 17・GIF 4。独自スタイルは `tests/fig_styles.rs` の 5 ケース）、`verify kicks`（5）。
 
 ### 差分テスト（ランダム）
 
