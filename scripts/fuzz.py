@@ -132,7 +132,7 @@ def main():
         common = ["path", "--field-path", fp, "-p", patterns, "--hold", hold, "--drop", drop, "--kicks", kicks,
                   "--key", "none", "--max-layer", "1"]
         jp, jt = run(["java", "-jar", jar] + common + ["--format", "csv", "--output-base", os.path.join(d, "java"), "--log-path", os.path.join(d, "java.log")], 600)
-        rp, rt = run([TF] + common + ["--output-base", os.path.join(d, "rust"), "--log-path", os.path.join(d, "rust.log")], 600)
+        rp, rt = run([TF] + common + ["--format", "fumen", "--output-base", os.path.join(d, "rust"), "--log-path", os.path.join(d, "rust.log")], 600)
         tj += jt
         tr += rt
         jc = os.path.join(d, "java_unique.csv")

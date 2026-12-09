@@ -270,8 +270,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if format == "csv" {
         let mut text = String::from("fumen,use,num-build\n");
         for s in &solutions {
-            let used: String = s.placements.iter().map(|p| p.piece.name()).collect();
-            text.push_str(&format!("{},{used},{}\n", link(s), s.orders));
+            text.push_str(&format!("{},{},{}\n", link(s), s.name, s.orders));
         }
         let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
         write_output(&out, &text)?;
@@ -303,8 +302,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             html.push_str("</pre><ul>\n");
             for s in group {
-                let used: String = s.placements.iter().map(|p| p.piece.name()).collect();
-                html.push_str(&format!("<li><a href=\"{}\" target=\"_blank\">{used} [{}]</a></li>\n", link(s), s.orders));
+                html.push_str(&format!("<li><a href=\"{}\" target=\"_blank\">{} [{}]</a></li>\n", link(s), s.name, s.orders));
             }
             html.push_str("</ul></section>\n");
         }

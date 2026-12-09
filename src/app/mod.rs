@@ -5,6 +5,7 @@ pub mod cover;
 pub mod fig;
 pub mod lut;
 pub mod path;
+pub mod path_csv;
 pub mod percent;
 pub mod ren;
 pub mod setup;

@@ -24,6 +24,21 @@ pub struct PathRequest<'a> {
     pub specified_only: bool,
     /// Also record the sequences covered as given (`--specified-only yes`) when the minimal set uses `specified_only: false`.
     pub track_specified: bool,
+    /// Also record, for each solution, the sequence sets that `path -f csv` lists ([`CsvInfo`]).
+    pub track_csv: bool,
+}
+
+/// What solution-finder's `PathPair` knows about a solution (sequences are piece indexes).
+#[derive(Clone, Debug, Default)]
+pub struct CsvInfo {
+    /// Orders in which the solution can be stacked, whatever the patterns are (`piecesSolution`).
+    pub solution: Vec<crate::path_hold::Seq>,
+    /// The part of `solution` that counts for the patterns (`blocksStreamForValidSolution`).
+    pub valid_solution: Vec<crate::path_hold::Seq>,
+    /// Sequences (with hold) the solution can be built from (`piecesPattern`).
+    pub pattern: Vec<crate::path_hold::Seq>,
+    /// Sequences as given by the patterns that build it (`validSpecifiedPatterns`).
+    pub specified: Vec<crate::path_hold::Seq>,
 }
 
 /// One perfect clear: the piece operations in a valid build order.
@@ -56,6 +71,8 @@ pub struct PathResult {
     /// Sequences each solution covers as given; only filled when `track_specified` is set and
     /// `specified_only` is false (otherwise `covered` is already this).
     pub specified: Vec<Bits>,
+    /// Same order as `solutions`; empty unless `track_csv`.
+    pub csv: Vec<CsvInfo>,
     pub stats: PathStats,
 }
 
@@ -106,7 +123,7 @@ pub fn solution_cells(
 }
 
 /// One build-order search result: the solution and, if requested, the sequences it covers.
-type Found = (Solution, Option<Bits>, Option<Bits>);
+type Found = (Solution, Option<Bits>, Option<Bits>, Option<CsvInfo>);
 
 fn finish(
     mut found: Vec<Found>,
@@ -120,15 +137,18 @@ fn finish(
     let mut solutions = Vec::with_capacity(found.len());
     let mut covered = Vec::new();
     let mut specified = Vec::new();
-    for (s, c, sp) in found {
+    let mut csv = Vec::new();
+    for (s, c, sp, info) in found {
         solutions.push(s);
         covered.extend(c);
         specified.extend(sp);
+        csv.extend(info);
     }
     PathResult {
         solutions,
         covered,
         specified,
+        csv,
         stats: PathStats {
             need_pieces: need,
             pop_count: pop,
@@ -256,6 +276,10 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
         let all = Sequences::new(request.patterns.clone(), usize::MAX).distinct_sequences();
         crate::path_hold::HoldUniverse::new(&all, need, request.use_hold)
     });
+    let csv_context = request.track_csv.then(|| {
+        let all = Sequences::new(request.patterns.clone(), usize::MAX).distinct_sequences();
+        (crate::path_hold::HoldUniverse::new(&all, need, request.use_hold), SeqDfa::new(&sequences))
+    });
     let packer = Packer::new(request.field);
     let ctx = BuildContext {
         field: request.field,
@@ -274,7 +298,17 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
             Some(u) => (Some(u.covered(&stack_orders(builder, &ctx, pieces))), if request.track_specified { specified } else { None }),
             None => (specified, None),
         };
-        Some((solution, bits, specified))
+        let info = csv_context.as_ref().map(|(universe, dfa)| {
+            let orders = stack_orders(builder, &ctx, pieces);
+            let pattern = universe.covered_sequences(&orders).into_iter().collect();
+            let bits = covered_sequences(builder, &ctx, pieces, dfa);
+            let specified = (0..bits.len).filter(|&i| bits.get(i)).map(|i| dfa.sequence_at(0, i).iter().map(|p| p.index() as u8).collect()).collect();
+            let (valid_solution, solution): (Vec<_>, Vec<_>) = orders.into_iter().partition(|o| universe.is_valid(o));
+            let mut all = valid_solution.clone();
+            all.extend(solution);
+            CsvInfo { solution: all, valid_solution, pattern, specified }
+        });
+        Some((solution, bits, specified, info))
     };
 
     let lut = request.lut.filter(|l| l.pieces == need && l.applies(request.field, request.movement));

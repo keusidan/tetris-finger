@@ -197,6 +197,33 @@ def record_fig(name, args, fmt):
     print("recorded", name)
 
 
+def record_pathcsv(name, args, key):
+    """`path -f csv -k <key>`: solution-finder's CSV (`expected.csv`, or `expected_unique.csv` for key none)."""
+    d = os.path.join(OUT, name)
+    shutil.rmtree(d, ignore_errors=True)
+    write(os.path.join(d, "args"), "\n".join(args + ["-f", "csv", "-k", key]) + "\n")
+    write(os.path.join(d, "kind"), "pathcsv\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        java(args + ["-f", "csv", "-k", key], os.path.join(tmp, "out"))
+        if key == "none":
+            shutil.copy(os.path.join(tmp, "out_unique.csv"), os.path.join(d, "expected_unique.csv"))
+        else:
+            shutil.copy(os.path.join(tmp, "out.csv"), os.path.join(d, "expected.csv"))
+    print("recorded", name)
+
+
+def pathcsv_cases():
+    fx = lambda n: ["path", "-fp", f"tests/fixtures/{n}/field.txt", "-pp", f"tests/fixtures/{n}/patterns.txt"]
+    hd_hold = fx("harddrop_avoid") + ["-d", "harddrop", "-H", "use"]
+    hd_avoid = fx("harddrop_avoid") + ["-d", "harddrop", "-H", "avoid"]
+    seq = fx("sequence_481")
+    cases = [("hd_hold_solution", hd_hold, "solution"), ("hd_hold_pattern", hd_hold, "pattern"), ("hd_hold_use", hd_hold, "use")]
+    cases += [(f"hd_avoid_{k}", hd_avoid, k) for k in ("none", "solution", "pattern", "use")]
+    cases += [(f"seq481_{k}", seq, k) for k in ("none", "pattern", "use")]
+    cases += [("h5_avoid_use", fx("h5_avoid_bag") + ["-H", "avoid"], "use")]
+    return cases
+
+
 def fig_cases():
     f = fig_fumens()
     q, n, per, tall, unlocked = FIG_QUIZ, FIG_NO_QUIZ, f["per_page"], f["tall"], FIG_QUIZ_UNLOCKED
@@ -301,6 +328,9 @@ def main(select):
     for name, extra in COVER_CASES:
         if not select or any(f"cover_{name}".startswith(x) for x in select):
             record_cover(f"cover_{name}", ["cover", "-t"] + fumens + ["-pp", "tests/fixtures/h6_bag/patterns.txt"] + extra)
+    for name, args, key in pathcsv_cases():
+        if not select or any(f"pathcsv_{name}".startswith(x) for x in select):
+            record_pathcsv(f"pathcsv_{name}", args, key)
     for name, fmt, args in fig_cases():
         if not select or any(f"fig_{name}".startswith(x) for x in select):
             record_fig(f"fig_{name}", ["util", "fig"] + args, fmt)

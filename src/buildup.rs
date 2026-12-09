@@ -180,6 +180,56 @@ impl Builder {
         self.count_rec(ctx, pieces, 0, ctx.field.grid, &mut memo)
     }
 
+    /// Depth-first search in the given list order (solution-finder's `BuildUpStream`): the first complete
+    /// stack order whose piece sequence `accept` takes. Returns indices into `pieces`.
+    pub fn first_accepted_order(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], accept: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        assert!(pieces.len() <= 32, "too many pieces for one candidate");
+        self.placeable.reset(pieces.len() + 3);
+        self.completable.reset(pieces.len());
+        if !self.completable(ctx, pieces, 0, ctx.field.grid) {
+            return None;
+        }
+        let mut path = Vec::with_capacity(pieces.len());
+        let mut seq = Vec::with_capacity(pieces.len());
+        self.accepted_dfs(ctx, pieces, 0, ctx.field.grid, &mut path, &mut seq, accept).then_some(path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accepted_dfs(
+        &mut self,
+        ctx: &BuildContext,
+        pieces: &[&PackPiece],
+        placed: u32,
+        filled: Grid,
+        path: &mut Vec<u8>,
+        seq: &mut Vec<u8>,
+        accept: &dyn Fn(&[u8]) -> bool,
+    ) -> bool {
+        if placed.count_ones() as usize == pieces.len() {
+            return accept(seq);
+        }
+        for i in 0..pieces.len() {
+            if placed & (1 << i) != 0 {
+                continue;
+            }
+            let p = pieces[i];
+            if self.placeable_mask(ctx, pieces, placed, filled, p.piece) & (1 << i) == 0 {
+                continue;
+            }
+            if !self.completable(ctx, pieces, placed | 1 << i, filled | p.mask) {
+                continue;
+            }
+            path.push(i as u8);
+            seq.push(p.piece.index() as u8);
+            if self.accepted_dfs(ctx, pieces, placed | 1 << i, filled | p.mask, path, seq, accept) {
+                return true;
+            }
+            path.pop();
+            seq.pop();
+        }
+        false
+    }
+
     fn count_rec(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], placed: u32, filled: Grid, memo: &mut FxHashMap<u32, u64>) -> u64 {
         let all = if pieces.len() == 32 { u32::MAX } else { (1u32 << pieces.len()) - 1 };
         if placed == all {

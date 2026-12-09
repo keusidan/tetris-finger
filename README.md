@@ -3,13 +3,13 @@
 [solution-finder](https://github.com/knewjade/solution-finder)（knewjade 氏, MIT）を Rust で書き直したものです。
 速度を最優先にしています。**コマンド名とオプションは solution-finder と互換**で、
 `java -jar sfinder.jar <command> ...` を `tetris-finger <command> ...` に置き換えれば動きます。
-出力ファイルの形式は独自です。CSV は廃止し、手順は**テト譜（v115@…）**で出力します。
+`path` の既定の出力は solution-finder と同じ **HTML** です。`-f fumen` で 1 行 1 解のテト譜、`-f csv` で solution-finder 形式の CSV（`-k none/solution/pattern/use`）を出力できます。
 
 | コマンド | 内容 | solution-finder との一致 |
 |---|---|---|
-| `path` | パターンから組めるパフェ手順をすべて列挙（テト譜出力。`-L 2` で minimal、`-r yes` で指定ミノの固定） | 解の集合が一致（fuzz テスト） |
+| `path` | パターンから組めるパフェ手順をすべて列挙（既定は HTML、`-f fumen` でテト譜、`-f csv` で CSV。`-L 2` で minimal、`-r yes` で指定ミノの固定） | 解の集合が一致（fuzz テスト） |
 | `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン | 成功率・ツリー・失敗パターンの並びまで一致（8 ケース、`tests/compat`） |
-| `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | 8 ケースで解の集合・手順数が一致（`tests/compat`）。`-fo csv` の「使用ミノ」の並びだけ違う |
+| `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | 8 ケースで解の集合・手順数・「使用ミノ」の並びまで一致（`tests/compat`） |
 | `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致。11 ケースは標準出力・表まで `tests/compat` で確認 |
 | `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
 | `ren` (`combo`) | REN が続く置き方 | REN 数ごとの手順まで一致 |
@@ -23,6 +23,8 @@
 ```bash
 cargo build --release
 ./target/release/tetris-finger path -t v115@... -p 'LJITZSTSJZ' -o output/path
+# => output/path_unique.html（solution-finder と同じ HTML）
+./target/release/tetris-finger path -t v115@... -p 'LJITZSTSJZ' -f fumen -o output/path
 # => output/path_unique.txt（1 行 1 解のテト譜）
 ./target/release/tetris-finger percent -t v115@... -p '*p7' -c 4
 ./target/release/tetris-finger spin -t v115@zgD8FeE8EeF8DeG8CeH8LeAgH -p '*p7' -ft 4
@@ -43,11 +45,12 @@ cargo build --release
 | `-th, --threads` | スレッド数（0 以下で全コア） |
 | `-lp, --log-path` | ログファイル |
 
-`path` の出力 `<出力名>_unique.txt` は 1 行に 1 解のテト譜です。1 ページ目が初期盤面と最初のミノで、
+`path -f fumen` の出力 `<出力名>_unique.txt` は 1 行に 1 解のテト譜です。1 ページ目が初期盤面と最初のミノで、
 以降 1 ページ 1 ミノずつ組み立て順に置かれ、ページ間でライン消去されます。
 組み立て順は solution-finder と違い、**入力パターンのミノ順（ホールド込み）で実際に組める順**です。
-`--format csv` は廃止しました。プログラムで手順を読みたいときは
-`tetris-finger util fumen -M ops -fp <出力ファイル>` で `ミノ,回転,x,y;...` に変換できます。
+プログラムで手順を読みたいときは `-f csv`（`-k none` は `ミノ,回転,x,y;...` を 1 行 1 解で出力）か、
+`tetris-finger util fumen -M ops -fp <出力ファイル>` で変換してください。
+`-f csv -k solution/pattern/use` は solution-finder と同じ見出し・列（`テト譜,使用ミノ,対応ツモ数 …` など）の CSV を 1 ファイルで出力します。
 出力のテト譜は CI で [knewjade/tetris-fumen](https://github.com/knewjade/tetris-fumen) を使って
 デコードし、各ミノが置けてパフェになることを確認しています（`scripts/verify_fumen.js`）。
 
@@ -88,7 +91,7 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
 
 ### 実装していないもの・違い
 
-* 未実装: `verify` は `verify kicks` のみ。`path` は solution-finder の既定の出力形式（HTML）ではなくテト譜テキストが既定です（`-f html` で HTML、`-f link` でリンク）
+* 未実装: `verify` は `verify kicks` のみ
 * **`path -L`（出力レイヤー）は速度優先で省略しています。** solution-finder の既定は minimal も出力しますが、
   この実装の既定は unique のみです（`--max-layer 2` を明示したときだけ `*_minimal.txt` を出力）。
   `--max-layer 2` の既定（`-so yes`）は solution-finder と 5 fixture で一致を確認。
@@ -158,7 +161,12 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
   **差が残る点**: `-l` が 24 を超えると Java は配列外参照で異常終了しますが、こちらは空行として描画します。
   PNG の出力先ディレクトリ名（`yyyyMMdd_HHmmss`）は UTC です（Java は JVM のタイムゾーン）。`-o` に親ディレクトリがないとき（`-o fig.png`）、
   Java は例外になりますがこちらはカレントディレクトリに出力します。GIF の圧縮バイト列は同一ではありません（デコード結果が同一）
-* `setup` の `-fo csv` の「使用ミノ」は solution-finder では探索の内部順（局所探索の発見順）のため、こちらは別の並びで出します（同じミノの集合）
+* `path -f csv`: 4 つのキー（`none` / `solution` / `pattern` / `use`）を solution-finder と 5 つの地形で比較し、行の集合が一致することを確認しました
+  （`tests/compat` の `pathcsv_*` 11 ケース）。**差が残る点**: `-k none` の minimal は同じ性能の解のうちどれを残すかが違うことがあります。
+  `solution` / `pattern` / `use` は `-L` を無視します。`-o -`（標準出力）ではログが CSV に混ざります。行の並びは Java の並列出力の順ではありません
+* `setup` の「使用ミノ」は solution-finder の並び（pack 探索の列挙順、`--n-pieces` の補助ミノがあるときは局所探索で最初に積める順）を
+  再現しており、`-fo csv` の 8 ケース・計 131 行すべて名前まで一致します。**未検証**: 高さ 5 以上の地形（Java は幅 2 のブロック）と、
+  同じミノを複数使うパターンでの並び
 * `spin` の比較は solution-finder の出力をフィールドの形（テト譜をデコードした結果）で集合にして行っています。
   ミノの並び順や解の並びは比較していません。上記のほか、ランダムな地形・ミノ・オプション 22 ケース（`-c 1`・`-fb 1`・`-f none` を含む）でも一致しました。それ以外のフィールド・パターンは未検証です
 
@@ -233,7 +241,7 @@ SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py spin_ seq_ # 接�
 ```
 
 現在のケース: `spin`（CSV・`--csv-java`・HTML の節を 15 ケース）、`ren`（12）、`path`（HTML・unique/minimal を `-so yes/no` の 10 ケース）、
-`percent`（8）、`setup`（8）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`util fig`（21: PNG 17・GIF 4）、`verify kicks`（5）。
+`percent`（8）、`setup`（8）、`path` の CSV（`pathcsv`、11 ケース）、`cover`（11）、`util seq`（20）、`util fumen`（9）、`util fig`（21: PNG 17・GIF 4）、`verify kicks`（5）。
 
 ### 差分テスト（ランダム）
 

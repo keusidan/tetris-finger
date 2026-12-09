@@ -84,7 +84,7 @@ fn check_fixture(dir: &Path) {
             .to_owned()
     };
     let movement = Movement::new(RotationSystem::srs(), DropType::parse(&option("drop")).unwrap()).unwrap();
-    let request = PathRequest { field: &field, patterns, use_hold: option("hold") == "use", movement: &movement, lut: None, track_sequences: false, specified_only: true, track_specified: false };
+    let request = PathRequest { field: &field, patterns, use_hold: option("hold") == "use", movement: &movement, lut: None, track_sequences: false, specified_only: true, track_specified: false, track_csv: false };
     let result = run(&request).unwrap();
 
     let ours: BTreeSet<Solution> = result.solutions.iter().map(|s| replay(&field, &s.operations)).collect();
@@ -161,6 +161,7 @@ fn minimal_layer_keeps_every_covered_sequence() {
             track_sequences: true,
             specified_only: true,
             track_specified: false,
+            track_csv: false,
         };
         let result = run(&request).unwrap();
         assert_eq!(result.covered.len(), result.solutions.len());

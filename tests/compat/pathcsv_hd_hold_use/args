@@ -1,0 +1,13 @@
+path
+-fp
+tests/fixtures/harddrop_avoid/field.txt
+-pp
+tests/fixtures/harddrop_avoid/patterns.txt
+-d
+harddrop
+-H
+use
+-f
+csv
+-k
+use

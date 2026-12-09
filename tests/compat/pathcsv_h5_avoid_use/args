@@ -1,0 +1,11 @@
+path
+-fp
+tests/fixtures/h5_avoid_bag/field.txt
+-pp
+tests/fixtures/h5_avoid_bag/patterns.txt
+-H
+avoid
+-f
+csv
+-k
+use

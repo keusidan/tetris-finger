@@ -33,17 +33,8 @@ pub const SPEC: Spec = &[
     ("cb", "cached-bit", Kind::Value),
 ];
 
-/// solution-finder's rule: strip the extension; an empty name or a directory gets "path".
-pub fn unique_output_path(base: &str) -> PathBuf {
-    suffixed_output_path(base, "unique", "txt")
-}
-
-/// Same naming rule for the `--max-layer 2` file.
-pub fn minimal_output_path(base: &str) -> PathBuf {
-    suffixed_output_path(base, "minimal", "txt")
-}
-
-fn suffixed_output_path(base: &str, kind: &str, ext: &str) -> PathBuf {
+/// `base` without its extension; an empty name or a directory gets "path".
+fn named_base(base: &str) -> String {
     let sep = base.rfind(['/', '\\']).map_or(0, |i| i + 1);
     let mut name = match base[sep..].rfind('.') {
         Some(dot) => base[..sep + dot].to_owned(),
@@ -52,7 +43,11 @@ fn suffixed_output_path(base: &str, kind: &str, ext: &str) -> PathBuf {
     if name.is_empty() || name.ends_with('/') || name.ends_with('\\') {
         name.push_str("path");
     }
-    PathBuf::from(format!("{name}_{kind}.{ext}"))
+    name
+}
+
+fn suffixed_output_path(base: &str, kind: &str, ext: &str) -> PathBuf {
+    PathBuf::from(format!("{}_{kind}.{ext}", named_base(base)))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -63,16 +58,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let reserved_mode = opts.yes_no("reserved", false)?;
     let mut html = false;
+    let mut csv: Option<super::path_csv::Key> = None;
     match opts.get("format").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("fumen") => {}
-        Some("html" | "link") => html = true,
-        Some("csv") => {
-            return Err("CSV output was removed: path writes one fumen (v115@...) per solution. \
-                        Use `tetris-finger util fumen -M ops` to read the operations."
-                .to_owned());
-        }
-        Some(other) => return Err(format!("Unsupported format: {other} (fumen, html)")),
+        Some("fumen") => {}
+        None | Some("html" | "link") => html = true,
+        Some("csv") => csv = Some(super::path_csv::Key::parse(opts.get("key").unwrap_or("none"))?),
+        Some(other) => return Err(format!("Unsupported format: format={other} (html, csv, fumen)")),
     }
+    let split = opts.yes_no("split", false)?;
     // 1: unique only (default), 2: also the minimal set.
     let layer: u8 = match opts.get("max-layer") {
         None | Some("1") => 1,
@@ -120,7 +113,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let pool = thread_pool(&opts)?;
     let lut = load_lut(&opts, &field, &mut log)?;
-    let request = PathRequest { field: &field, patterns, use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 || html, specified_only, track_specified: html };
+    let csv_info = matches!(csv, Some(k) if k != super::path_csv::Key::None);
+    let request = PathRequest { field: &field, patterns: patterns.clone(), use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 || html, specified_only, track_specified: html, track_csv: csv_info };
     let mut result = match pool.install(|| path::run(&request)) {
         Ok(r) => r,
         Err(e) => {
@@ -160,45 +154,67 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out(format!("  -> time = {} ms", result.stats.search_time.as_millis()));
     log.out("");
 
-    let unique_path = unique_output_path(opts.get("output-base").unwrap_or("output/path.csv"));
-    // One fumen per solution: the field, then one page per piece in build order
-    // (pieces lock and lines clear between pages, like the game).
     let output_base = opts.get("output-base").unwrap_or("output/path.csv").to_owned();
-    let unique_path = if html { suffixed_output_path(&output_base, "unique", "html") } else { unique_path };
-    let all: Vec<usize> = (0..result.solutions.len()).collect();
-    let text = if html {
-        html_page(&base, &field, &result, &all)
-    } else {
-        let mut text = String::new();
-        for solution in &result.solutions {
-            let pages = fumen::pages_from_ops(&base, &solution.operations, "");
-            text.push_str(&fumen::encode(&pages));
-            text.push('\n');
-        }
-        text
-    };
-    write_output(&unique_path, &text)?;
-
     log.out("# Output file");
-    log.out(format!("Found path [unique] = {}", result.solutions.len()));
-    log.out(format!("  -> {}", unique_path.display()));
-    if layer >= 2 {
-        let keep = path::select_minimal(&result.covered);
-        let text = if html {
-            html_page(&base, &field, &result, &keep)
-        } else {
-            let mut text = String::new();
-            for &i in &keep {
-                let pages = fumen::pages_from_ops(&base, &result.solutions[i].operations, "");
-                text.push_str(&fumen::encode(&pages));
-                text.push('\n');
+    if let Some(key) = csv.filter(|k| *k != super::path_csv::Key::None) {
+        use super::path_csv as c;
+        // One file (`<name>.csv`) whatever the layer.
+        let out = if output_base == "-" { PathBuf::from("-") } else { with_extension(&named_base(&output_base), "csv") };
+        log.out(format!("Found path = {}", result.solutions.len()));
+        let text = match key {
+            c::Key::Solution => c::solution_csv(&base, &field, &result, split),
+            c::Key::Pattern => {
+                let (text, success, all) = c::pattern_csv(&base, &field, &result, &patterns, hold, split);
+                log.out("");
+                log.out("perfect clear percent");
+                log.out(format!("  -> success = {:.2}% ({success}/{all})", 100.0 * success as f64 / all as f64));
+                text
             }
-            text
+            _ => {
+                let (text, combinations) = c::use_csv(&base, &field, &result, &patterns, split);
+                log.out(format!("Found piece combinations = {combinations}"));
+                text
+            }
         };
-        let minimal_path = if html { suffixed_output_path(&output_base, "minimal", "html") } else { minimal_output_path(&output_base) };
-        write_output(&minimal_path, &text)?;
-        log.out(format!("Found path [minimal] = {}", keep.len()));
-        log.out(format!("  -> {}", minimal_path.display()));
+        write_output(&out, &text)?;
+        log.out(format!("  -> {}", out.display()));
+    } else {
+        let ext = if csv.is_some() { "csv" } else if html { "html" } else { "txt" };
+        let path_for = |kind: &str| -> PathBuf {
+            if csv.is_some() && output_base == "-" { PathBuf::from("-") } else { suffixed_output_path(&output_base, kind, ext) }
+        };
+        let text_of = |indexes: &[usize]| -> String {
+            if csv.is_some() {
+                super::path_csv::operations_csv(indexes.iter().map(|&i| result.solutions[i].clone()))
+            } else if html {
+                html_page(&base, &field, &result, indexes)
+            } else {
+                // One fumen per solution: the field, then one page per piece in build order
+                // (pieces lock and lines clear between pages, like the game).
+                let mut text = String::new();
+                for &i in indexes {
+                    let pages = fumen::pages_from_ops(&base, &result.solutions[i].operations, "");
+                    text.push_str(&fumen::encode(&pages));
+                    text.push('\n');
+                }
+                text
+            }
+        };
+        let all: Vec<usize> = (0..result.solutions.len()).collect();
+        let unique_path = path_for("unique");
+        let console = output_base == "-" && csv.is_some();
+        if !(console && layer >= 2) {
+            write_output(&unique_path, &text_of(&all))?;
+        }
+        log.out(format!("Found path [unique] = {}", result.solutions.len()));
+        log.out(format!("  -> {}", unique_path.display()));
+        if layer >= 2 {
+            let keep = path::select_minimal(&result.covered);
+            let minimal_path = path_for("minimal");
+            write_output(&minimal_path, &text_of(&keep))?;
+            log.out(format!("Found path [minimal] = {}", keep.len()));
+            log.out(format!("  -> {}", minimal_path.display()));
+        }
     }
     log.out("");
     log.out("# Finalize");
@@ -296,10 +312,10 @@ mod tests {
 
     #[test]
     fn output_names_follow_solution_finder() {
-        assert_eq!(unique_output_path("output/path.csv"), PathBuf::from("output/path_unique.txt"));
-        assert_eq!(unique_output_path("dir/result"), PathBuf::from("dir/result_unique.txt"));
-        assert_eq!(unique_output_path("out/"), PathBuf::from("out/path_unique.txt"));
-        assert_eq!(unique_output_path("a.b/c"), PathBuf::from("a.b/c_unique.txt"));
+        assert_eq!(suffixed_output_path("output/path.csv", "unique", "txt"), PathBuf::from("output/path_unique.txt"));
+        assert_eq!(suffixed_output_path("dir/result", "unique", "txt"), PathBuf::from("dir/result_unique.txt"));
+        assert_eq!(suffixed_output_path("out/", "unique", "txt"), PathBuf::from("out/path_unique.txt"));
+        assert_eq!(suffixed_output_path("a.b/c", "unique", "txt"), PathBuf::from("a.b/c_unique.txt"));
     }
 
     #[test]

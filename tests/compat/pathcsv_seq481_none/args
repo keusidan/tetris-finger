@@ -1,0 +1,9 @@
+path
+-fp
+tests/fixtures/sequence_481/field.txt
+-pp
+tests/fixtures/sequence_481/patterns.txt
+-f
+csv
+-k
+none

@@ -35,6 +35,8 @@ pub struct SetupSolution {
     pub placements: Vec<Placement>,
     /// Number of orders the set can be stacked in (independent of patterns).
     pub orders: u64,
+    /// Piece names in solution-finder's order (the "使用ミノ" column).
+    pub name: String,
 }
 
 impl SetupSolution {
@@ -224,6 +226,7 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
                 };
                 if let Some(order) = order {
                     let orders = builder.count_orders(&ctx, &set_pieces);
+                    let name = solution_name(request, builder, &ctx, &set_pieces);
                     let placements = order
                         .iter()
                         .map(|&i| {
@@ -231,7 +234,7 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
                             Placement { piece: p.piece, rotation: p.rotation, x: p.x, y: p.axis_row as i8 }
                         })
                         .collect();
-                    found.push(SetupSolution { placements, orders });
+                    found.push(SetupSolution { placements, orders, name });
                 }
             });
             (candidates, found)
@@ -241,6 +244,60 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
     let mut solutions: Vec<SetupSolution> = results.into_iter().flat_map(|(_, s)| s).collect();
     solutions.sort();
     Ok(SetupResult { solutions, candidates })
+}
+
+/// solution-finder's operation order for a solution. Its pack search goes through blocks of
+/// `block_width` columns from left to right and lists them from the rightmost one to the leftmost;
+/// a piece belongs to the block of its leftmost cell. Inside a block the pieces that only cover fill
+/// cells of later blocks (added last) come first, then the ones that cover fill cells of the block;
+/// each group goes from the largest to the smallest by (piece, rotation, x, y). Pieces that only
+/// use margin cells are appended afterwards by its local search, sorted by piece.
+fn raw_order(request: &SetupRequest, set: &[&PackPiece]) -> Vec<usize> {
+    let block_width = if request.height <= 4 { 3 } else { 2 };
+    let leftmost = |p: &PackPiece| -> usize {
+        let mut m = p.mask;
+        let mut x = WIDTH;
+        while m != 0 {
+            x = x.min(m.trailing_zeros() as usize % WIDTH);
+            m &= m - 1;
+        }
+        x
+    };
+    let owner = |p: &PackPiece| leftmost(p) / block_width;
+    // Whether the piece covers a fill cell in its own block.
+    let base = |p: &PackPiece| -> bool {
+        let mut m = p.mask & request.fill;
+        while m != 0 {
+            if (m.trailing_zeros() as usize % WIDTH) / block_width == owner(p) {
+                return true;
+            }
+            m &= m - 1;
+        }
+        false
+    };
+    let key = |p: &PackPiece| (p.piece, p.rotation, p.x, p.axis_row);
+    let (mut pack, mut extra): (Vec<usize>, Vec<usize>) = (0..set.len()).partition(|&i| set[i].mask & request.fill != 0);
+    pack.sort_by(|&a, &b| (owner(set[b]), base(set[a]), key(set[b])).cmp(&(owner(set[a]), base(set[b]), key(set[a]))));
+    extra.sort_by_key(|&i| key(set[i]));
+    pack.extend(extra);
+    pack
+}
+
+/// Piece names of a solution in solution-finder's order. Without margin-only pieces that is the pack
+/// search order; with them its local search replaces the list by the first order a depth-first
+/// search over the operations (stably sorted by y) can stack.
+fn solution_name(request: &SetupRequest, builder: &mut Builder, ctx: &BuildContext, set: &[&PackPiece]) -> String {
+    let mut raw = raw_order(request, set);
+    let has_margin_only = set.iter().any(|p| p.mask & request.fill == 0);
+    if has_margin_only {
+        raw.sort_by_key(|&i| set[i].axis_row);
+        let list: Vec<&PackPiece> = raw.iter().map(|&i| set[i]).collect();
+        if let Some(order) = builder.first_accepted_order(ctx, &list, &|_| true) {
+            return order.iter().map(|&i| list[i as usize].piece.name()).collect();
+        }
+        raw = raw_order(request, set);
+    }
+    raw.iter().map(|&i| set[i].piece.name()).collect()
 }
 
 /// Any valid stacking order of the set, if there is one.

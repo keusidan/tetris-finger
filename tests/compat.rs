@@ -282,13 +282,8 @@ fn percent_output_matches() {
 #[test]
 fn setup_solutions_match() {
     for case in cases("setup") {
-        // The `use` column is compared as a multiset: solution-finder names a solution with the order its
-        // pack search produced the pieces, which is not reproduced.
-        let key = |r: &Vec<String>| {
-            let mut pieces: Vec<char> = r[1].chars().collect();
-            pieces.sort();
-            (canon(&r[0]), pieces.into_iter().collect::<String>(), r[2].clone())
-        };
+        // The `use` column (solution-finder's piece order) is compared exactly.
+        let key = |r: &Vec<String>| (canon(&r[0]), r[1].clone(), r[2].clone());
         let java: Vec<_> = rows(&case.expected("expected.csv")).iter().map(key).collect();
         let rust: Vec<_> = rows(&case.run(&["-fo", "csv"], ".csv")).iter().map(key).collect();
         diff("setup rows", &case.name, java, rust);
@@ -399,5 +394,92 @@ fn fig_images_match() {
             }
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+// ---------------------------------------------------------------- path -f csv
+
+/// Blocks of a build order (`P,R,x,y;...`) in the field's original coordinates, so equal solutions
+/// compare equal whatever order the pieces are listed in.
+fn replay_blocks(field: &tetris_finger::field::FieldDef, line: &str) -> std::collections::BTreeSet<(char, Vec<(i32, i32)>)> {
+    use tetris_finger::field::{WIDTH, bit};
+    use tetris_finger::piece::{Piece, Placement, Rotation};
+    let h = field.height as i32;
+    let mut filled = std::collections::BTreeSet::new();
+    for y in 0..h {
+        for x in 0..WIDTH as i32 {
+            if field.grid & bit(x as usize, y as usize) != 0 {
+                filled.insert((x, y));
+            }
+        }
+    }
+    let full = |filled: &std::collections::BTreeSet<(i32, i32)>, y: i32| (0..WIDTH as i32).all(|x| filled.contains(&(x, y)));
+    let mut rows: Vec<i32> = (0..h).filter(|&y| !full(&filled, y)).collect();
+    let mut solution = std::collections::BTreeSet::new();
+    for op in line.split(';') {
+        let p: Vec<&str> = op.split(',').collect();
+        let rotation = match p[1] {
+            "0" => Rotation::Spawn,
+            "R" => Rotation::Right,
+            "2" => Rotation::Reverse,
+            _ => Rotation::Left,
+        };
+        let op = Placement { piece: Piece::from_char(p[0].chars().next().unwrap()).unwrap(), rotation, x: p[2].parse().unwrap(), y: p[3].parse().unwrap() };
+        let mut original: Vec<(i32, i32)> = op.cells().iter().map(|&(x, y)| (x as i32, rows[y as usize])).collect();
+        filled.extend(original.iter().copied());
+        original.sort_unstable();
+        solution.insert((op.piece.name(), original));
+        rows.retain(|&y| !full(&filled, y));
+    }
+    solution
+}
+
+/// One CSV row with its fumens decoded and its `;`-separated lists sorted, so that row and list order
+/// (a `HashSet` order in solution-finder) do not matter.
+fn csv_row(key: &str, row: &[String]) -> Vec<String> {
+    let list = |s: &str| -> String {
+        let mut v: Vec<&str> = s.split(';').filter(|x| !x.is_empty()).collect();
+        v.sort_unstable();
+        v.join(";")
+    };
+    let fumens = |s: &str| -> String {
+        let mut v: Vec<String> = s.split(';').filter(|x| !x.is_empty()).map(canon).collect();
+        v.sort_unstable();
+        v.join(";")
+    };
+    match key {
+        "solution" => vec![canon(&row[0]), row[1].clone(), row[2].clone(), row[3].clone(), row[4].clone(), list(&row[5]), list(&row[6]), list(&row[7])],
+        "pattern" => vec![row[0].clone(), row[1].clone(), list(&row[2]), list(&row[3]), fumens(&row[4])],
+        _ => vec![row[0].clone(), row[1].clone(), row[2].clone(), fumens(&row[3]), list(&row[4])],
+    }
+}
+
+/// `path -f csv`: each `--key` layout equals solution-finder's (rows and lists as sets).
+#[test]
+fn path_csv_matches() {
+    for case in cases("pathcsv") {
+        let key = case.args[case.args.iter().position(|a| a == "-k").unwrap() + 1].clone();
+        if key == "none" {
+            let fp = &case.args[case.args.iter().position(|a| a == "-fp").unwrap() + 1];
+            let field = tetris_finger::field::FieldDef::parse_text(&fs::read_to_string(root().join(fp)).unwrap(), None).unwrap();
+            let lines = |text: String| -> std::collections::BTreeSet<_> { text.lines().filter(|l| !l.is_empty()).map(|l| replay_blocks(&field, l)).collect() };
+            let java = lines(case.expected("expected_unique.csv"));
+            let rust = lines(case.run(&[], "_unique.csv"));
+            assert!(!java.is_empty());
+            assert_eq!(java, rust, "{}: solutions", case.name);
+            continue;
+        }
+        let rows_of = |text: String| -> (String, Vec<Vec<String>>) {
+            let mut lines = text.lines();
+            let header = lines.next().unwrap().to_owned();
+            let mut rows: Vec<Vec<String>> = lines.map(|l| csv_row(&key, &l.split(',').map(str::to_owned).collect::<Vec<_>>())).collect();
+            rows.sort();
+            (header, rows)
+        };
+        let java = rows_of(case.expected("expected.csv"));
+        let rust = rows_of(case.run(&[], ".csv"));
+        assert_eq!(java.0, rust.0, "{}: header", case.name);
+        assert_eq!(java.1.len(), rust.1.len(), "{}: row count", case.name);
+        assert!(java.1 == rust.1, "{}: rows", case.name);
     }
 }

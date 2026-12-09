@@ -136,13 +136,33 @@ impl HoldUniverse {
     /// Sequences covered by a solution that can be stacked in each of `orders` (hold ignored).
     pub fn covered(&self, orders: &FxHashSet<Seq>) -> Bits {
         let mut bits = Bits::zeros(self.len());
-        let mut set = |seq: &[u8]| {
+        self.for_each_covered(orders, |seq| {
             if let Some(&i) = self.all.get(&key(seq)) {
                 bits.words[(i / 64) as usize] |= 1 << (i % 64);
             }
-        };
+        });
+        bits
+    }
+
+    /// The same sequences as [`covered`](Self::covered), listed (solution-finder's `piecesPattern`).
+    pub fn covered_sequences(&self, orders: &FxHashSet<Seq>) -> FxHashSet<Seq> {
+        let mut out = FxHashSet::default();
+        self.for_each_covered(orders, |seq| {
+            if self.all.contains_key(&key(seq)) {
+                out.insert(seq.to_vec());
+            }
+        });
+        out
+    }
+
+    /// Whether `order` is one of the stack orders that count (solution-finder's `validPieces`).
+    pub fn is_valid(&self, order: &[u8]) -> bool {
+        self.valid.contains(&key(order))
+    }
+
+    fn for_each_covered(&self, orders: &FxHashSet<Seq>, mut set: impl FnMut(&[u8])) {
         for order in orders {
-            if !self.valid.contains(&key(order)) {
+            if !self.is_valid(order) {
                 continue;
             }
             if !self.use_hold {
@@ -163,7 +183,6 @@ impl HoldUniverse {
             }
         }
         let _ = (self.need, self.reduced);
-        bits
     }
 }
 

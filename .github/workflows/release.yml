@@ -82,8 +82,8 @@ jobs:
       - name: Check path output (LUT = search, fumens valid by tetris-fumen)
         run: |
           printf '4\n__________\n__________\n__________\n__________\n' > empty4.txt
-          ./target/release/tetris-finger path -fp empty4.txt -p 'TIJLOSZ,TIJ' --lut 4linepc.lut.gz -o lut.txt -lp /dev/null
-          ./target/release/tetris-finger path -fp empty4.txt -p 'TIJLOSZ,TIJ' --lut none -o search.txt -lp /dev/null
+          ./target/release/tetris-finger path -fp empty4.txt -p 'TIJLOSZ,TIJ' --lut 4linepc.lut.gz -f fumen -o lut.txt -lp /dev/null
+          ./target/release/tetris-finger path -fp empty4.txt -p 'TIJLOSZ,TIJ' --lut none -f fumen -o search.txt -lp /dev/null
           python3 scripts/compare.py empty4.txt lut_unique.txt search_unique.txt --sequence TIJLOSZTIJ
           npm install --prefix scripts --no-save tetris-fumen@1.1.3
           NODE_PATH=scripts/node_modules node scripts/verify_fumen.js lut_unique.txt
