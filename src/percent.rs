@@ -220,8 +220,24 @@ impl Bits {
         }
     }
 
+    /// Every bit in `start..start + len` is set (stops at the first clear bit).
     pub fn range_full(&self, start: u64, len: u64) -> bool {
-        self.count_range(start, len) == len
+        let end = start + len;
+        let mut i = start;
+        while i < end {
+            if i.is_multiple_of(64) && i + 64 <= end {
+                if self.words[(i / 64) as usize] != u64::MAX {
+                    return false;
+                }
+                i += 64;
+            } else {
+                if !self.get(i) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        true
     }
 }
 
@@ -324,6 +340,18 @@ impl Eval<'_> {
             child_offset += len;
         }
     }
+}
+
+/// Like [`evaluate`] on one thread with one memo table: for small graphs (one piece set), where
+/// sequences that start differently soon meet in the same automaton state.
+pub fn evaluate_serial(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits {
+    let mut success = Bits::zeros(dfa.count[0]);
+    if graph.start == NONE || graph.full == NONE {
+        return success;
+    }
+    let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
+    eval.solve_into(graph.start, NO_HOLD, 0, &[], &mut success, 0);
+    success
 }
 
 /// Successful sequences (bitset over the automaton's leaves) for reaching `graph.full`.

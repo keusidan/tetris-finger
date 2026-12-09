@@ -79,27 +79,99 @@ pub struct Builder {
     placeable: Memo,
     /// `placed` -> can every remaining piece still be placed in some order? (0/1)
     completable: Memo,
-    /// Sequence-search states known to fail, tagged with the generation.
+    /// Sequence-search states known to fail, tagged with `search_generation`.
     failed: FxHashMap<(u32, u64, u8), u32>,
+    /// One per `find_order` call (the failures depend on the sequences).
+    search_generation: u32,
+    /// The pieces and field `placeable` and `completable` hold answers for. Those answers do not
+    /// depend on the sequences, so consecutive queries about the same set share them.
+    memo_for: Option<MemoOwner>,
     path: Vec<u8>,
     /// Visible field of the last `filled` grid seen (several piece types query the same state).
     last_field: Option<(Grid, u16, Columns)>,
+    /// Reachable positions per (visible field, piece), shared by every candidate this builder checks:
+    /// candidate sets of one search share most of their intermediate fields.
+    reach: ReachCache,
+}
+
+/// Flood-fill results keyed by the visible field and the piece. Valid for one movement and clear
+/// line (`owner`); bounded, cleared when full.
+#[derive(Default)]
+struct ReachCache {
+    owner: (usize, usize),
+    maps: FxHashMap<(Columns, u8), ReachMap>,
+}
+
+impl ReachCache {
+    const MAX_ENTRIES: usize = 1 << 16;
+
+    fn get(&mut self, movement: &Movement, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        let owner = (movement as *const Movement as usize, height);
+        if self.owner != owner {
+            self.maps.clear();
+            self.owner = owner;
+        }
+        if let Some(map) = self.maps.get(&(*cols, piece.index() as u8)) {
+            return *map;
+        }
+        if self.maps.len() >= Self::MAX_ENTRIES {
+            self.maps.clear();
+        }
+        let map = movement.reach_map(cols, piece, height);
+        self.maps.insert((*cols, piece.index() as u8), map);
+        map
+    }
 }
 
 const NO_HOLD: u8 = 7;
+
+#[derive(PartialEq)]
+struct MemoOwner {
+    pieces: Vec<PackPiece>,
+    grid: Grid,
+    height: usize,
+    line_clear: bool,
+    movement: usize,
+}
 
 impl Builder {
     pub fn new() -> Builder {
         Builder::default()
     }
 
+    /// Start answering queries about `pieces`: keep the memo tables when they already belong to
+    /// this set on this field, otherwise start them afresh.
+    fn begin(&mut self, ctx: &BuildContext, pieces: &[&PackPiece]) {
+        let same = self.memo_for.as_ref().is_some_and(|o| {
+            o.grid == ctx.field.grid
+                && o.height == ctx.field.height
+                && o.line_clear == ctx.line_clear
+                && o.movement == ctx.movement as *const Movement as usize
+                && o.pieces.len() == pieces.len()
+                && o.pieces.iter().zip(pieces).all(|(a, b)| a == *b)
+        });
+        if same {
+            return;
+        }
+        self.placeable.reset(pieces.len() + 3);
+        self.completable.reset(pieces.len());
+        self.memo_for = Some(MemoOwner {
+            pieces: pieces.iter().map(|&&p| p).collect(),
+            grid: ctx.field.grid,
+            height: ctx.field.height,
+            line_clear: ctx.line_clear,
+            movement: ctx.movement as *const Movement as usize,
+        });
+    }
+
     /// Returns a build order (indices into `pieces`) if one exists.
     pub fn find_order(&mut self, ctx: &BuildContext, pieces: &[&PackPiece]) -> Option<Vec<u8>> {
         assert!(pieces.len() <= 32, "too many pieces for one candidate");
-        self.placeable.reset(pieces.len() + 3);
-        self.completable.reset(pieces.len());
-        if self.failed.len() > 1 << 20 {
+        self.begin(ctx, pieces);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if self.failed.len() > 1 << 20 || self.search_generation == 0 {
             self.failed.clear();
+            self.search_generation = 1;
         }
         self.path.clear();
 
@@ -131,8 +203,7 @@ impl Builder {
     /// Returns false when the set cannot be stacked at all.
     pub fn stack_graph(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], emit: &mut impl FnMut(Grid, &PackPiece, Grid)) -> bool {
         assert!(pieces.len() <= 32, "too many pieces for one candidate");
-        self.placeable.reset(pieces.len() + 3);
-        self.completable.reset(pieces.len());
+        self.begin(ctx, pieces);
         if !self.completable(ctx, pieces, 0, ctx.field.grid) {
             return false;
         }
@@ -174,8 +245,7 @@ impl Builder {
 
     /// Number of distinct orders in which the whole set can be stacked (ignoring sequences).
     pub fn count_orders(&mut self, ctx: &BuildContext, pieces: &[&PackPiece]) -> u64 {
-        self.placeable.reset(pieces.len() + 3);
-        self.completable.reset(pieces.len());
+        self.begin(ctx, pieces);
         let mut memo: FxHashMap<u32, u64> = FxHashMap::default();
         self.count_rec(ctx, pieces, 0, ctx.field.grid, &mut memo)
     }
@@ -184,8 +254,7 @@ impl Builder {
     /// stack order whose piece sequence `accept` takes. Returns indices into `pieces`.
     pub fn first_accepted_order(&mut self, ctx: &BuildContext, pieces: &[&PackPiece], accept: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
         assert!(pieces.len() <= 32, "too many pieces for one candidate");
-        self.placeable.reset(pieces.len() + 3);
-        self.completable.reset(pieces.len());
+        self.begin(ctx, pieces);
         if !self.completable(ctx, pieces, 0, ctx.field.grid) {
             return None;
         }
@@ -272,7 +341,7 @@ impl Builder {
             return true;
         }
         let key = (placed, state.key(), hold);
-        let generation = self.completable.generation;
+        let generation = self.search_generation;
         if self.failed.get(&key) == Some(&generation) {
             return false;
         }
@@ -401,7 +470,13 @@ impl Builder {
                     continue;
                 }
                 let placement = current_placement(p, cleared);
-                if Movement::on_ground(&cols, &placement) && ctx.movement.reachable(&cols, &placement, height, &mut map) {
+                if !Movement::on_ground(&cols, &placement) {
+                    continue;
+                }
+                if map.is_none() && !Movement::harddrop_reachable(&cols, &placement) && !ctx.movement.hard_only(piece) {
+                    map = Some(self.reach.get(ctx.movement, &cols, piece, height));
+                }
+                if ctx.movement.reachable(&cols, &placement, height, &mut map) {
                     mask |= 1 << i;
                 }
             }

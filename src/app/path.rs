@@ -114,7 +114,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let pool = thread_pool(&opts)?;
     let lut = load_lut(&opts, &field, &mut log)?;
     let csv_info = matches!(csv, Some(k) if k != super::path_csv::Key::None);
-    let request = PathRequest { field: &field, patterns: patterns.clone(), use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 || html, specified_only, track_specified: html, track_csv: csv_info };
+    let request = PathRequest { field: &field, patterns: patterns.clone(), use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 || html, specified_only, track_specified: html, track_csv: csv_info, counts_only: layer < 2 };
     let mut result = match pool.install(|| path::run(&request)) {
         Ok(r) => r,
         Err(e) => {
@@ -136,6 +136,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut it = keep.iter();
         result.solutions.retain(|_| *it.next().unwrap());
         for list in [&mut result.covered, &mut result.specified] {
+            if !list.is_empty() {
+                let mut it = keep.iter();
+                list.retain(|_| *it.next().unwrap());
+            }
+        }
+        for list in [&mut result.covered_counts, &mut result.specified_counts] {
             if !list.is_empty() {
                 let mut it = keep.iter();
                 list.retain(|_| *it.next().unwrap());
@@ -228,8 +234,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
 /// sequences each covers), each linking to its fumen, and a link to every solution on one fumen.
 fn html_page(base: &tetris_finger::colorfield::ColorField, field: &tetris_finger::field::FieldDef, result: &path::PathResult, indexes: &[usize]) -> String {
     use tetris_finger::colorfield::piece_color;
-    let shown = if result.specified.is_empty() { &result.covered } else { &result.specified };
-    let total = shown.first().map_or(0, |b| b.len);
+    let (shown, total) = if result.specified_counts.is_empty() {
+        (&result.covered_counts, result.covered_total)
+    } else {
+        (&result.specified_counts, result.specified_total)
+    };
     struct Item {
         label: String,
         link: String,
@@ -243,7 +252,7 @@ fn html_page(base: &tetris_finger::colorfield::ColorField, field: &tetris_finger
         .iter()
         .map(|&i| {
             let solution = &result.solutions[i];
-            let counter: u64 = shown[i].words.iter().map(|w| w.count_ones() as u64).sum();
+            let counter = shown[i];
             let cells = path::solution_cells(field, &solution.operations);
             // A piece whose blocks skip a row sits across a row that was cleared earlier.
             let deleted = cells.chunks(4).any(|c| {

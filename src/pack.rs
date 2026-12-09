@@ -32,6 +32,8 @@ pub struct Packer {
     pub pieces: Vec<PackPiece>,
     /// Indices into `pieces`, grouped by the lowest cell each piece covers.
     by_min_cell: Vec<Vec<u32>>,
+    /// Indices into `pieces`, for every cell the piece covers.
+    by_cell: Vec<Vec<u32>>,
     area: Grid,
 }
 
@@ -93,7 +95,15 @@ impl Packer {
         for (index, p) in pieces.iter().enumerate() {
             by_min_cell[p.mask.trailing_zeros() as usize].push(index as u32);
         }
-        Packer { height, field: field.grid, pieces, by_min_cell, area: crate::field::area_mask(height) }
+        let mut by_cell = vec![Vec::new(); height * WIDTH];
+        for (index, p) in pieces.iter().enumerate() {
+            let mut m = p.mask;
+            while m != 0 {
+                by_cell[m.trailing_zeros() as usize].push(index as u32);
+                m &= m - 1;
+            }
+        }
+        Packer { height, field: field.grid, pieces, by_min_cell, by_cell, area: crate::field::area_mask(height) }
     }
 
     /// Split the search into independent subtrees (for parallel execution).
@@ -168,13 +178,22 @@ impl Packer {
         if !parity_feasible(empty, counter, counters) {
             return;
         }
+        // Piece types already checked against the counters at this node, and those allowed.
+        let (mut checked, mut allowed) = (0u8, 0u8);
         for &index in &self.by_min_cell[empty.trailing_zeros() as usize] {
             let p = &self.pieces[index as usize];
             if p.mask & filled != 0 {
                 continue;
             }
             let next_counter = counter.add(p.piece);
-            if !counters.allows(next_counter) {
+            let bit = 1u8 << p.piece.index();
+            if checked & bit == 0 {
+                checked |= bit;
+                if counters.allows(next_counter) {
+                    allowed |= bit;
+                }
+            }
+            if allowed & bit == 0 {
                 continue;
             }
             if p.need != 0 {
@@ -184,6 +203,12 @@ impl Packer {
                     continue;
                 }
             }
+            if !self.neighbours_coverable(filled | p.mask, p.mask) {
+                if p.need != 0 {
+                    separated.pop();
+                }
+                continue;
+            }
             chosen.push(index);
             self.search_rec(filled | p.mask, next_counter, counters, chosen, separated, on_cover);
             chosen.pop();
@@ -191,6 +216,24 @@ impl Packer {
                 separated.pop();
             }
         }
+    }
+
+    /// Every empty cell next to the piece just placed can still be covered by some piece
+    /// (ignoring piece counts and line-clear order, so a failure is certain).
+    #[inline]
+    fn neighbours_coverable(&self, filled: Grid, placed: Grid) -> bool {
+        const NOT_LEFT: Grid = !column_mask(0);
+        const NOT_RIGHT: Grid = !column_mask(WIDTH - 1);
+        let around = ((placed & NOT_RIGHT) << 1) | ((placed & NOT_LEFT) >> 1) | (placed << WIDTH) | (placed >> WIDTH);
+        let mut cells = around & self.area & !filled;
+        while cells != 0 {
+            let c = cells.trailing_zeros() as usize;
+            cells &= cells - 1;
+            if !self.by_cell[c].iter().any(|&i| self.pieces[i as usize].mask & filled == 0) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Is there an order of line clears that lets every piece be placed?
@@ -236,6 +279,17 @@ impl Packer {
             pending = still;
         }
     }
+}
+
+/// Cells in column `x`.
+const fn column_mask(x: usize) -> Grid {
+    let mut mask: Grid = 0;
+    let mut y = 0;
+    while y < crate::field::MAX_HEIGHT {
+        mask |= 1 << (y * WIDTH + x);
+        y += 1;
+    }
+    mask
 }
 
 /// Cells in even columns.

@@ -5,7 +5,7 @@ use crate::field::FieldDef;
 use crate::lut::Lut;
 use crate::pack::{PackPiece, Packer};
 use crate::pattern::{CounterFilter, Pattern, SeqDfa, Sequences};
-use crate::percent::{Bits, StackGraph, evaluate};
+use crate::percent::{Bits, StackGraph, evaluate_serial};
 use crate::piece::Placement;
 use crate::reach::Movement;
 use rayon::prelude::*;
@@ -26,6 +26,10 @@ pub struct PathRequest<'a> {
     pub track_specified: bool,
     /// Also record, for each solution, the sequence sets that `path -f csv` lists ([`CsvInfo`]).
     pub track_csv: bool,
+    /// With `track_sequences`: keep only how many sequences each solution covers
+    /// ([`PathResult::covered_counts`] / [`PathResult::specified_counts`]), not the sets. Enough for
+    /// the HTML page; the sets take `sequences / 8` bytes per solution.
+    pub counts_only: bool,
 }
 
 /// What solution-finder's `PathPair` knows about a solution (sequences are piece indexes).
@@ -73,6 +77,13 @@ pub struct PathResult {
     pub specified: Vec<Bits>,
     /// Same order as `solutions`; empty unless `track_csv`.
     pub csv: Vec<CsvInfo>,
+    /// Number of sequences in each of `covered` (also filled with `counts_only`).
+    pub covered_counts: Vec<u64>,
+    /// Number of sequences in each of `specified` (also filled with `counts_only`).
+    pub specified_counts: Vec<u64>,
+    /// Size of the sequence sets `covered_counts` / `specified_counts` count in (0 without solutions).
+    pub covered_total: u64,
+    pub specified_total: u64,
     pub stats: PathStats,
 }
 
@@ -122,8 +133,17 @@ pub fn solution_cells(
     out
 }
 
-/// One build-order search result: the solution and, if requested, the sequences it covers.
-type Found = (Solution, Option<Bits>, Option<Bits>, Option<CsvInfo>);
+/// Sequences a solution covers: their number, the size of the universe and, unless only counts
+/// are kept, the set.
+type Covered = Option<(u64, u64, Option<Bits>)>;
+
+/// One build-order search result: the solution and, if requested, the sequences it covers
+/// (all of them, and as given) and its CSV information.
+type Found = (Solution, Covered, Covered, Option<CsvInfo>);
+
+fn count_bits(b: &Bits) -> u64 {
+    b.words.iter().map(|w| w.count_ones() as u64).sum()
+}
 
 fn finish(
     mut found: Vec<Found>,
@@ -137,11 +157,22 @@ fn finish(
     let mut solutions = Vec::with_capacity(found.len());
     let mut covered = Vec::new();
     let mut specified = Vec::new();
+    let mut covered_counts = Vec::new();
+    let mut specified_counts = Vec::new();
     let mut csv = Vec::new();
+    let (mut covered_total, mut specified_total) = (0, 0);
     for (s, c, sp, info) in found {
         solutions.push(s);
-        covered.extend(c);
-        specified.extend(sp);
+        if let Some((count, total, bits)) = c {
+            covered_counts.push(count);
+            covered_total = total;
+            covered.extend(bits);
+        }
+        if let Some((count, total, bits)) = sp {
+            specified_counts.push(count);
+            specified_total = total;
+            specified.extend(bits);
+        }
         csv.extend(info);
     }
     PathResult {
@@ -149,6 +180,10 @@ fn finish(
         covered,
         specified,
         csv,
+        covered_counts,
+        specified_counts,
+        covered_total,
+        specified_total,
         stats: PathStats {
             need_pieces: need,
             pop_count: pop,
@@ -176,7 +211,7 @@ fn covered_sequences(
     edges.sort_unstable();
     edges.dedup();
     let graph = StackGraph::from_parts(ctx.field, vec![(1, edges)]);
-    evaluate(&graph, dfa, ctx.use_hold)
+    evaluate_serial(&graph, dfa, ctx.use_hold)
 }
 
 /// Every order in which the pieces can be stacked (hold ignored), as piece-index sequences.
@@ -308,7 +343,8 @@ pub fn run(request: &PathRequest) -> Result<PathResult, String> {
             all.extend(solution);
             CsvInfo { solution: all, valid_solution, pattern, specified }
         });
-        Some((solution, bits, specified, info))
+        let keep = |b: Option<Bits>| b.map(|b| (count_bits(&b), b.len, (!request.counts_only).then_some(b)));
+        Some((solution, keep(bits), keep(specified), info))
     };
 
     let lut = request.lut.filter(|l| l.pieces == need && l.applies(request.field, request.movement));
