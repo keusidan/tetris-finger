@@ -69,84 +69,77 @@ impl StackGraph {
         let ctx = BuildContext { field, movement, sequences: &dummy, use_hold: false, line_clear: true };
         let need = field.empty_cells() as usize / 4;
         let lut = lut.filter(|l| l.pieces == need && l.applies(field, movement));
-        let parts: Vec<(usize, Vec<(Grid, u8, Grid)>)> = if let Some(lut) = lut {
+        let (piece_sets, edges) = if let Some(lut) = lut {
             lut.check_packer(&packer)?;
             lut.sets(counters)
                 .fold(
-                    || (Builder::new(), 0usize, Vec::new()),
-                    |(mut builder, mut sets, mut edges), set| {
+                    || (Builder::new(), EdgeSet::new()),
+                    |(mut builder, mut part), set| {
                         let pieces: Vec<&PackPiece> = set.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                        if builder.stack_graph(&ctx, &pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
-                            sets += 1;
-                        }
-                        if edges.len() > 1 << 20 {
-                            edges.sort_unstable();
-                            edges.dedup();
-                        }
-                        (builder, sets, edges)
+                        part.add_set(&mut builder, &ctx, &pieces);
+                        (builder, part)
                     },
                 )
-                .map(|(_, sets, mut edges)| {
-                    edges.sort_unstable();
-                    edges.dedup();
-                    (sets, edges)
-                })
-                .collect()
+                .map(|(_, part)| part.finish())
+                .reduce(|| (0, Vec::new()), merge_parts)
         } else {
-            Self::search_parts(&packer, &ctx, counters)
+            let tasks = packer.split(counters, rayon::current_num_threads() * 32);
+            tasks
+                .par_iter()
+                .map_init(Builder::new, |builder, task| {
+                    let mut part = EdgeSet::new();
+                    packer.search(task, counters, &mut |chosen| {
+                        let pieces: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
+                        part.add_set(builder, &ctx, &pieces);
+                    });
+                    part.finish()
+                })
+                .reduce(|| (0, Vec::new()), merge_parts)
         };
-        Ok(Self::from_parts(field, parts))
+        Ok(Self::from_sorted_edges(field, piece_sets, edges))
     }
 
-    fn search_parts(packer: &Packer, ctx: &BuildContext, counters: &CounterFilter) -> Vec<(usize, Vec<(Grid, u8, Grid)>)> {
-        let tasks = packer.split(counters, rayon::current_num_threads() * 32);
-        tasks
-            .par_iter()
-            .map_init(Builder::new, |builder, task| {
-                let mut edges = Vec::new();
-                let mut sets = 0;
-                packer.search(task, counters, &mut |chosen| {
-                    let pieces: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                    if builder.stack_graph(ctx, &pieces, &mut |from, p, to| edges.push((from, p.piece as u8, to))) {
-                        sets += 1;
-                    }
-                });
-                edges.sort_unstable();
-                edges.dedup();
-                (sets, edges)
-            })
-            .collect()
-    }
-
+    /// The graph of one worker's or one piece set's edges `(from, piece, to)`.
     pub fn from_parts(field: &FieldDef, parts: Vec<(usize, Vec<(Grid, u8, Grid)>)>) -> StackGraph {
         let piece_sets = parts.iter().map(|(s, _)| s).sum();
-        let mut edges: Vec<(Grid, u8, Grid)> = parts.into_iter().flat_map(|(_, e)| e).collect();
+        let mut edges: Vec<Edge> = parts.into_iter().flat_map(|(_, e)| e).map(|(a, p, b)| edge(a, p, b)).collect();
         edges.par_sort_unstable();
         edges.dedup();
+        Self::from_sorted_edges(field, piece_sets, edges)
+    }
 
+    /// `edges` must be sorted and free of duplicates.
+    fn from_sorted_edges(field: &FieldDef, piece_sets: usize, edges: Vec<Edge>) -> StackGraph {
+        let full = field.grid | area_mask(field.height);
         let mut grids: Vec<Grid> = Vec::with_capacity(edges.len() + 2);
         grids.push(field.grid);
-        let full = field.grid | area_mask(field.height);
         grids.push(full);
-        for &(a, _, b) in &edges {
-            grids.push(a);
-            grids.push(b);
+        // Sources are sorted within each piece, so most repeats are skipped here already.
+        let mut last = None;
+        for &(a, _) in &edges {
+            let a = a & GRID_MASK;
+            if last != Some(a) {
+                grids.push(a);
+                last = Some(a);
+            }
         }
+        grids.extend(edges.iter().map(|&(_, b)| b));
         grids.par_sort_unstable();
         grids.dedup();
+        grids.shrink_to_fit();
 
         let mut graph = StackGraph { grids, offsets: Vec::new(), targets: Vec::with_capacity(edges.len()), start: 0, full: 0, piece_sets };
         let mut offsets = vec![0u32; graph.grids.len() * 8 + 1];
-        for &(a, p, _) in &edges {
-            offsets[graph.node(a) as usize * 8 + p as usize + 1] += 1;
+        for &(a, _) in &edges {
+            offsets[graph.node(a & GRID_MASK) as usize * 8 + (a >> PIECE_SHIFT) as usize + 1] += 1;
         }
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
         let mut targets = vec![0u32; edges.len()];
         let mut fill = offsets.clone();
-        for &(a, p, b) in &edges {
-            let slot = &mut fill[graph.node(a) as usize * 8 + p as usize];
+        for &(a, b) in &edges {
+            let slot = &mut fill[graph.node(a & GRID_MASK) as usize * 8 + (a >> PIECE_SHIFT) as usize];
             targets[*slot as usize] = graph.node(b);
             *slot += 1;
         }
@@ -156,6 +149,86 @@ impl StackGraph {
         graph.full = graph.node(full);
         graph
     }
+}
+
+/// A move between two fields: the source with the piece in its top byte, and the target.
+/// Fields use the low `WIDTH * MAX_HEIGHT` bits; packing keeps an edge at 32 bytes.
+type Edge = (Grid, Grid);
+const PIECE_SHIFT: u32 = 120;
+const GRID_MASK: Grid = (1 << PIECE_SHIFT) - 1;
+const _: () = assert!(crate::field::WIDTH * crate::field::MAX_HEIGHT <= PIECE_SHIFT as usize);
+
+fn edge(from: Grid, piece: u8, to: Grid) -> Edge {
+    (from | (piece as Grid) << PIECE_SHIFT, to)
+}
+
+/// Edges collected by one worker, deduplicated whenever they double, so memory follows the
+/// distinct edges rather than every edge of every piece set.
+struct EdgeSet {
+    piece_sets: usize,
+    edges: Vec<Edge>,
+    limit: usize,
+}
+
+impl EdgeSet {
+    const START: usize = 1 << 20;
+
+    fn new() -> EdgeSet {
+        EdgeSet { piece_sets: 0, edges: Vec::new(), limit: Self::START }
+    }
+
+    fn add_set(&mut self, builder: &mut Builder, ctx: &BuildContext, pieces: &[&PackPiece]) {
+        let edges = &mut self.edges;
+        if builder.stack_graph(ctx, pieces, &mut |from, p, to| edges.push(edge(from, p.piece as u8, to))) {
+            self.piece_sets += 1;
+        }
+        if self.edges.len() > self.limit {
+            self.edges.sort_unstable();
+            self.edges.dedup();
+            self.limit = (self.edges.len() * 2).max(Self::START);
+        }
+    }
+
+    fn finish(mut self) -> (usize, Vec<Edge>) {
+        self.edges.sort_unstable();
+        self.edges.dedup();
+        self.edges.shrink_to_fit();
+        (self.piece_sets, self.edges)
+    }
+}
+
+/// Merge two sorted, duplicate-free edge lists.
+fn merge_parts((sa, a): (usize, Vec<Edge>), (sb, b): (usize, Vec<Edge>)) -> (usize, Vec<Edge>) {
+    if a.is_empty() {
+        return (sa + sb, b);
+    }
+    if b.is_empty() {
+        return (sa + sb, a);
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    drop((a, b));
+    out.shrink_to_fit();
+    (sa + sb, out)
 }
 
 /// A fixed-length bitset.

@@ -254,6 +254,8 @@ L/J と縦 T は ±2、縦 I は ±4）を `pack.rs` の枝刈りに入れてい
 | percent: tetrilab の盤面で `*p7,*p3` | 10.9 s | 8.9 s |
 | setup: 4 段（fill 24 マス・margin 12 マス）、`*p7,*p3 -c yes` | 10.6 s | 7.0 s |
 | setup: 5 段（fill 32 マス・margin 18 マス）、`*p7,*p2` | 29 s | 19 s |
+| percent: 空の 4 段、`*p7,*p3` | 49 s・最大 3.5 GB | 47 s・最大 1.0 GB |
+| percent: 空の 4 段、`S,Z,T,*p4,*p3` | メモリ不足で停止（10 GB 超） | 175 s・最大 1.8 GB |
 
 ## 検証
 
