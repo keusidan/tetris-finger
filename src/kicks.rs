@@ -571,8 +571,8 @@ O.EN=( 0,-1)
         })
     }
 
-    /// A horizontal I lying on the floor, 180 pressed twice: with `tetrio-srs` it does not move;
-    /// with `srs+` the second press lifts it one row.
+    /// A horizontal I lying on the floor, 180 pressed twice: in TETR.IO's "SRS" setting it does not
+    /// move, in "SRS+" the second press lifts it one row (both checked in the game, 2026-12-10).
     #[test]
     fn i_on_the_floor_turned_180_twice() {
         use crate::piece::Placement;
