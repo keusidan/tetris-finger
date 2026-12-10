@@ -40,7 +40,7 @@ cargo build --release
 | `-p, --patterns` / `-pp, --patterns-path` | ミノ順パターン（`TIJLOSZ`, `*`, `*p7`, `*!`, `[SZ]`, `[^T]`, `[TIJ]p2` …） |
 | `-H, --hold` | `use`（既定）/ `avoid` |
 | `-d, --drop` | `softdrop`（既定）/ `harddrop` / `softdrop180` / `t-softdrop`（`cover` では `tsz`〜`tst` も） |
-| `-K, --kicks` | `srs`（既定）/ `nokicks` / `@ファイル`（`.properties` 形式） |
+| `-K, --kicks` | `srs`（既定）/ `nokicks` / `srs+`（TETR.IO の SRS+）/ `tetrio-srs`（TETR.IO の SRS）/ `@ファイル`（`.properties` 形式）。180 回転を使うには `-d softdrop180` も指定 |
 | `-o, --output-base` | 出力先（`-` で標準出力） |
 | `-th, --threads` | スレッド数（0 以下で全コア） |
 | `-lp, --log-path` | ログファイル |
@@ -180,7 +180,7 @@ FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック�
 ```
 src/
   piece.rs    ミノ・回転・形状。同じブロックを占める回転の同一視（solution-finder の MinoShifter 相当）
-  kicks.rs    回転法則。SRS はオフセット表から導出、.properties のキック定義も読み込み可
+  kicks.rs    回転法則。SRS はオフセット表から導出。TETR.IO の SRS / SRS+（180 回転キック付き）も内蔵、.properties のキック定義も読み込み可
   field.rs    盤面。行優先 u128（探索用、元座標）と列優先 [u32; 10]（移動判定用、ライン消去後）
   pattern.rs  ミノ順パターン。列挙せずに小さなオートマトンとして辿る（*p7*p7 でもメモリ不要）
   reach.rs    到達判定。ビットボードの塗りつぶし（後述）

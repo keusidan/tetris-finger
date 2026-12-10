@@ -501,4 +501,34 @@ mod tests {
         assert!(check(&rows, left, DropType::Softdrop));
         assert!(check(&rows, right, DropType::Softdrop));
     }
+
+    fn check_with(rows: &[&str], p: Placement, system: RotationSystem, drop: DropType) -> bool {
+        let (c, h) = cols(rows);
+        Movement::new(system, drop).unwrap().reachable(&c, &p, h + 2, &mut None)
+    }
+
+    // Boards found by searching for differences between the tables (the kick lists themselves are
+    // checked against the published tables in `kicks.rs`); kept as regression cases.
+
+    #[test]
+    fn t_needs_a_180_kick() {
+        let rows = ["X_____X___", "__________", "__X_______", "__________"];
+        let t = Placement { piece: Piece::T, rotation: Rotation::Spawn, x: 1, y: 0 };
+        assert!(!check_with(&rows, t, RotationSystem::srs(), DropType::Softdrop));
+        assert!(check_with(&rows, t, RotationSystem::tetrio_srs(), DropType::Softdrop180));
+        assert!(check_with(&rows, t, RotationSystem::srs_plus(), DropType::Softdrop180));
+        // The same table without 180 moves behaves like SRS here.
+        assert!(!check_with(&rows, t, RotationSystem::tetrio_srs(), DropType::Softdrop));
+    }
+
+    #[test]
+    fn i_needs_srs_plus_i_kicks() {
+        // Reached through SRS+'s symmetric 90 I kicks, with or without 180 moves.
+        let rows = ["__________", "X___X____X", "X_________", "____X_____"];
+        let i = Placement { piece: Piece::I, rotation: Rotation::Spawn, x: 1, y: 0 };
+        assert!(!check_with(&rows, i, RotationSystem::srs(), DropType::Softdrop));
+        assert!(!check_with(&rows, i, RotationSystem::tetrio_srs(), DropType::Softdrop180));
+        assert!(check_with(&rows, i, RotationSystem::srs_plus(), DropType::Softdrop180));
+        assert!(check_with(&rows, i, RotationSystem::srs_plus(), DropType::Softdrop));
+    }
 }
