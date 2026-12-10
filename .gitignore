@@ -4,3 +4,4 @@ output/
 .claude/
 .mcp.json
 scripts/node_modules/
+__pycache__/
