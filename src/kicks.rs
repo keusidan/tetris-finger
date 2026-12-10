@@ -561,4 +561,28 @@ O.EN=( 0,-1)
             }
         }
     }
+
+    /// Turn by 180 on an empty field with only the floor: the first test that keeps the piece
+    /// inside the 10-wide field and above the floor, or `None` when none does.
+    fn flip_on_floor(system: &RotationSystem, p: crate::piece::Placement) -> Option<crate::piece::Placement> {
+        system.kicks(p.piece, p.rotation, Direction::Flip).iter().find_map(|&(kx, ky)| {
+            let q = crate::piece::Placement { rotation: p.rotation.flip(), x: p.x + kx, y: p.y + ky, ..p };
+            q.cells().iter().all(|&(x, y)| (0..10).contains(&x) && y >= 0).then_some(q)
+        })
+    }
+
+    /// A horizontal I lying on the floor, 180 pressed twice. In TETR.IO's "SRS" setting it does
+    /// not move (checked in the game, 2026-12-10); in SRS+ the second press lifts it one row.
+    #[test]
+    fn i_on_the_floor_turned_180_twice() {
+        use crate::piece::Placement;
+        let start = Placement { piece: Piece::I, rotation: Rotation::Spawn, x: 4, y: 0 };
+        assert_eq!(flip_on_floor(&RotationSystem::tetrio_srs(), start), None);
+
+        let plus = RotationSystem::srs_plus();
+        let once = flip_on_floor(&plus, start).unwrap();
+        assert_eq!(sorted(once.cells().to_vec()), sorted(start.cells().to_vec()));
+        let twice = flip_on_floor(&plus, once).unwrap();
+        assert_eq!(sorted(twice.cells().to_vec()), sorted(start.cells().iter().map(|&(x, y)| (x, y + 1)).collect()));
+    }
 }
