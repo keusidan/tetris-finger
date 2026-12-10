@@ -40,7 +40,7 @@ cargo build --release
 | `-p, --patterns` / `-pp, --patterns-path` | ミノ順パターン（`TIJLOSZ`, `*`, `*p7`, `*!`, `[SZ]`, `[^T]`, `[TIJ]p2` …） |
 | `-H, --hold` | `use`（既定）/ `avoid` |
 | `-d, --drop` | `softdrop`（既定）/ `harddrop` / `softdrop180` / `t-softdrop`（`cover` では `tsz`〜`tst` も） |
-| `-K, --kicks` | `srs`（既定）/ `nokicks` / `srs+`（TETR.IO の SRS+）/ `tetrio-srs`（TETR.IO の SRS）/ `@ファイル`（`.properties` 形式）。180 回転を使うには `-d softdrop180` も指定 |
+| `-K, --kicks` | `srs`（既定）/ `nokicks` / `srs+`（TETR.IO の SRS+）/ `tetrio-srs`（TETR.IO の SRS）/ `jstris180`（Jstris の 180 回転。実機未確認）/ `@ファイル`（`.properties` 形式）。180 回転を使うには `-d softdrop180` も指定 |
 | `-o, --output-base` | 出力先（`-` で標準出力） |
 | `-th, --threads` | スレッド数（0 以下で全コア） |
 | `-lp, --log-path` | ログファイル |

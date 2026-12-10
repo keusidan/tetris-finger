@@ -86,6 +86,10 @@ const SRS_PLUS_I: [[&[(i8, i8)]; 2]; 4] = [
     [&[(0, 0), (1, 0), (-2, 0), (1, -2), (-2, 1)], &[(0, 0), (1, 0), (-2, 0), (1, 2), (-2, -1)]],
 ];
 
+/// Jstris 180 kicks for every piece but O, by starting rotation, relative to the pure rotation;
+/// the same table as the `jstris180.properties` kick file. Not yet checked in the game.
+const JSTRIS_180: [[(i8, i8); 2]; 4] = [[(0, 0), (0, 1)], [(0, 0), (1, 0)], [(0, 0), (0, -1)], [(0, 0), (-1, 0)]];
+
 /// SRS+ 180 kicks for I by starting rotation.
 const I_PLUS_180: [[(i8, i8); 2]; 4] = [[(0, 0), (0, 1)], [(0, 0), (1, 0)], [(0, 0), (0, -1)], [(0, 0), (-1, 0)]];
 
@@ -195,6 +199,14 @@ impl RotationSystem {
             }
         }
         system.set_flip_kicks(&JLSTZ_180, &I_PLUS_180);
+        system
+    }
+
+    /// Jstris: standard SRS, plus one 180 kick (a one-cell shift) for every piece but O.
+    pub fn jstris180() -> RotationSystem {
+        let mut system = RotationSystem::srs();
+        system.name = "jstris180".to_owned();
+        system.set_flip_kicks(&JSTRIS_180, &JSTRIS_180);
         system
     }
 
@@ -311,13 +323,14 @@ impl RotationSystem {
         Ok(RotationSystem { name: name.to_owned(), table })
     }
 
-    /// Resolve the `--kicks` option: `srs`, `nokicks`, `srs+`, `tetrio-srs`, `@path` or a file path.
+    /// Resolve the `--kicks` option: `srs`, `nokicks`, `srs+`, `tetrio-srs`, `jstris180`, `@path` or a file path.
     pub fn load(spec: &str) -> Result<RotationSystem, String> {
         match spec.to_ascii_lowercase().as_str() {
             "srs" | "default" => return Ok(RotationSystem::srs()),
             "nokicks" => return Ok(RotationSystem::no_kicks()),
             "srs+" => return Ok(RotationSystem::srs_plus()),
             "tetrio-srs" => return Ok(RotationSystem::tetrio_srs()),
+            "jstris180" => return Ok(RotationSystem::jstris180()),
             _ => {}
         }
         let path = spec.strip_prefix('@').unwrap_or(spec);
@@ -522,6 +535,65 @@ O.EN=( 0,-1)
         });
         assert!(system.supports_180());
         assert_eq!(RotationSystem::load("tetrio-srs").unwrap(), system);
+    }
+
+    #[test]
+    fn jstris180_matches_its_kick_file() {
+        const FLIPS: &str = "
+L.NS=(0,0)(0,+1)
+L.EW=(0,0)(+1,0)
+L.SN=(0,0)(0,-1)
+L.WE=(0,0)(-1,0)
+J.NS=&L.NS
+J.EW=&L.EW
+J.SN=&L.SN
+J.WE=&L.WE
+S.NS=&L.NS
+S.EW=&L.EW
+S.SN=&L.SN
+S.WE=&L.WE
+Z.NS=&L.NS
+Z.EW=&L.EW
+Z.SN=&L.SN
+Z.WE=&L.WE
+T.NS=&L.NS
+T.EW=&L.EW
+T.SN=&L.SN
+T.WE=&L.WE
+I.NS=(+1,-1)(+1,0)
+I.EW=(-1,-1)(0,-1)
+I.SN=(-1,+1)(-1,0)
+I.WE=(+1,+1)(0,+1)
+O.NS=(+1,+1)
+O.EW=(+1,-1)
+O.SN=(-1,-1)
+O.WE=(-1,+1)
+";
+        let parsed = RotationSystem::parse_properties("jstris180", &format!("{SRS_PROPERTIES}{FLIPS}")).unwrap();
+        let built = RotationSystem::jstris180();
+        // Compare offsets only: `L.NE=&T.NE` above also copies T's privilege marks onto L.
+        for piece in Piece::ALL {
+            for from in Rotation::ALL {
+                for direction in Direction::ALL {
+                    assert_eq!(
+                        parsed.kicks(piece, from, direction),
+                        built.kicks(piece, from, direction),
+                        "{piece:?} {from:?} {direction:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(RotationSystem::load("jstris180").unwrap(), built);
+        check_against_true_kicks(&built, |piece, from, direction| match (piece, direction) {
+            (Piece::O, Direction::Flip) => vec![(0, 0)],
+            (_, Direction::Flip) => match from {
+                Rotation::Spawn => vec![(0, 0), (0, 1)],
+                Rotation::Right => vec![(0, 0), (1, 0)],
+                Rotation::Reverse => vec![(0, 0), (0, -1)],
+                Rotation::Left => vec![(0, 0), (-1, 0)],
+            },
+            _ => guideline_90(piece, from, direction),
+        });
     }
 
     #[test]
