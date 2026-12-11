@@ -1,6 +1,6 @@
 [package]
 name = "tetris-finger"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A fast Rust rewrite of solution-finder (perfect clear path search for Tetris)"
 license = "MIT"
