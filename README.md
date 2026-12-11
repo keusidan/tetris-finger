@@ -13,6 +13,7 @@
 | `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致。11 ケースは標準出力・表まで `tests/compat` で確認 |
 | `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
 | `ren` (`combo`) | REN が続く置き方 | REN 数ごとの手順まで一致 |
+| `nextbag` | 盤面から次の 1 巡（7 ミノ）の全 5040 順のうち T スピンを打てる順の数（`-g` で GPU） | （独自） |
 | `lut` | 4 ライン PC の表の作成・確認 | （独自） |
 | `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | どちらも標準出力が**行単位で完全一致**（`tests/compat`、`util seq` は 20 ケース、`util fumen` は 9 ケース） |
 | `util fig` | テト譜を GIF / PNG に変換（ネクスト・ホールド・テーマ・ページ範囲） | 全フレームの**ピクセルが一致**（21 ケース、`tests/compat`） |
@@ -88,6 +89,25 @@ solution-finder の `spin` と同じ考え方（ライン埋め → 足場 → T
 
 `-f strict`（既定）/ `ignore-t` / `none` で `O` / `X` / `-` の表示を絞り込めます。
 FIN / NEO / ISO の判定も同じ規則（裏向きからの回転とキック番号）です。
+
+### `nextbag` について
+
+テト譜の最後のページ（ミノを置いてライン消去した後）から、次の 1 巡 7 ミノの 5040 通りの順それぞれで、
+その巡の T で T スピン（既定は TSD、`-l` で消去行数、`-m yes` で Mini も可）を打てるかを数えます。
+順はすべて分かっている前提で、ホールドあり（空から開始）、T 以外のミノは `-ht` 行（既定 6）より下に置き、
+T より前のライン消去は `-cb`（既定 yes）で切り替えます。
+
+```sh
+tetris-finger nextbag -t v115@vhG5IJTbB/qB0pBGsBatBFmB      # => fumen  5040  5040
+tetris-finger nextbag -i fumens.txt -K tetrio-srs -d softdrop180
+```
+
+- CPU 版は（盤面・ホールド・未出のミノ）をメモ化した深さ優先探索で、親がまだ必要な順だけを調べ、平らな盤面から試します。
+- `-g`（`cargo build --release --features gpu`、NVIDIA GPU）は全状態を 1 段ずつ展開する版です。
+  カーネル（`src/nextbag/kernels.cu`）は実行時に NVRTC でコンパイルし、CUDA ドライバも実行時に読み込みます。
+  盤面は 6 行まで、ドロップは softdrop / softdrop180 のみです。
+- `--features gpu-emu` では同じカーネルを C++ として CPU で動かし、`cargo test --release --features gpu-emu nextbag`
+  で CPU 版と結果が一致することを確認します（GPU なしで確認できます）。
 
 ### 実装していないもの・違い
 

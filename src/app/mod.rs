@@ -5,6 +5,7 @@ pub mod cover;
 pub mod fig;
 pub mod fig_style;
 pub mod lut;
+pub mod nextbag;
 pub mod path;
 pub mod path_csv;
 pub mod percent;
@@ -31,6 +32,7 @@ COMMANDS:
     ren       Placements that keep the combo (REN) going the longest
     setup     Every way to fill the given cells (fill / margin / free)
     spin      Piece sets that complete a T-spin (with roof search)
+    nextbag   Bag orders that reach a T-spin from each field (CPU or GPU)
     verify    verify kicks: fumens of the wall-kick test positions
     lut       Build / inspect the 4-line perfect-clear table (speeds up path / percent)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
@@ -47,6 +49,7 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
         Some("ren" | "combo") => ren::run(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("spin") => spin::run(&args[1..]),
+        Some("nextbag") => nextbag::run(&args[1..]),
         Some("util") => util::run(&args[1..]),
         Some("lut") => lut::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),

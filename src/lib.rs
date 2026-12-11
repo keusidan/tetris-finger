@@ -22,6 +22,7 @@ pub mod field;
 pub mod fumen;
 pub mod kicks;
 pub mod lut;
+pub mod nextbag;
 pub mod pack;
 pub mod path;
 pub mod path_hold;
