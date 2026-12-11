@@ -23,6 +23,7 @@ use crate::piece::{Piece, Placement, Rotation, shape};
 use crate::reach::{Movement, TSpin, TSpinName};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A piece position that may be split by rows cleared before it is placed (solution-finder's
 /// separable minos): `gap` holds, for each step between two rows of the piece, how many
@@ -219,6 +220,34 @@ struct Search<'a> {
     by_cell: Vec<Vec<u32>>,
     field_def: FieldDef,
     any_order: crate::pattern::Sequences,
+    /// Search steps left (see [`run_first`]); `u64::MAX` for a full search.
+    budget: AtomicU64,
+    /// Set when the budget runs out or, in [`run_first`], when a T-spin is found.
+    stop: AtomicBool,
+    /// Stop at the first buildable T-spin.
+    first: bool,
+}
+
+impl Search<'_> {
+    /// Spends one search step; `false` once the search has to stop.
+    fn step(&self) -> bool {
+        if self.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = self.budget.load(Ordering::Relaxed);
+        if left == 0 {
+            self.stop.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if left != u64::MAX {
+            self.budget.store(left - 1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
 }
 
 struct Cover<'s> {
@@ -234,6 +263,9 @@ struct Cover<'s> {
 
 impl Cover<'_> {
     fn run(&self, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, emit: &mut impl FnMut(&[u32])) {
+        if !self.s.step() {
+            return;
+        }
         let uncovered = self.required & !used;
         if uncovered == 0 {
             emit(chosen);
@@ -261,7 +293,9 @@ impl Cover<'_> {
     }
 }
 
-pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
+/// Everything [`run`] and [`run_first`] share: the search tables, the T positions and the
+/// pieces left once the T is taken.
+fn prepare<'a>(req: &'a SpinRequest<'a>, budget: u64, first: bool) -> Result<(Search<'a>, Vec<Placement>, u16, PieceCounter), String> {
     if req.height > MAX_HEIGHT {
         return Err(format!("spin supports a margin height up to {MAX_HEIGHT}"));
     }
@@ -297,6 +331,9 @@ pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
         by_cell,
         field_def: FieldDef { height: req.height, grid: field },
         any_order: crate::pattern::Sequences::new(vec![any], total.max(1)),
+        budget: AtomicU64::new(budget),
+        stop: AtomicBool::new(false),
+        first,
     };
 
     let ts: Vec<Placement> = all_placements(req.height, field, |p| p == Piece::T, false)
@@ -308,7 +345,11 @@ pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
         })
         .collect();
     let avail = remove(req.pieces, Piece::T);
+    Ok((search, ts, fill_rows, avail))
+}
 
+pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
+    let (search, ts, fill_rows, avail) = prepare(req, u64::MAX, false)?;
     let mut solutions: Vec<SpinSolution> = ts
         .par_iter()
         .map_init(Builder::new, |builder, t| search_t(&search, builder, t, fill_rows, avail))
@@ -319,6 +360,43 @@ pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
             .cmp(&(b.mark, std::cmp::Reverse(b.lines), b.piece_count(), b.t, &b.fill, &b.roof))
     });
     Ok(solutions)
+}
+
+/// The result of [`run_first`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstSpin {
+    /// The first buildable T-spin ([`Mark::Spin`]) found, if any.
+    pub solution: Option<SpinSolution>,
+    /// Search steps spent.
+    pub steps: u64,
+    /// The budget ran out before the search finished (a `None` solution is then not a proof
+    /// that no T-spin exists).
+    pub exhausted: bool,
+}
+
+/// Looks for one buildable T-spin and stops there, spending at most `budget` search steps.
+///
+/// A step is one node of the exact-cover search, one fill set checked, one scaffold
+/// candidate or one roof node. The search runs on the calling thread in a fixed order, so
+/// the same request and budget always give the same result on any machine (a wall-clock
+/// limit would not).
+pub fn run_first(req: &SpinRequest, budget: u64) -> Result<FirstSpin, String> {
+    let (search, ts, fill_rows, avail) = prepare(req, budget, true)?;
+    let mut builder = Builder::new();
+    let mut solution = None;
+    for t in &ts {
+        let found = search_t(&search, &mut builder, t, fill_rows, avail);
+        if let Some(sol) = found.into_iter().find(|s| s.mark == Mark::Spin) {
+            solution = Some(sol);
+            break;
+        }
+        if search.stopped() {
+            break;
+        }
+    }
+    let left = search.budget.load(Ordering::Relaxed);
+    let exhausted = solution.is_none() && left == 0;
+    Ok(FirstSpin { solution, steps: budget - left, exhausted })
 }
 
 fn search_t(s: &Search, builder: &mut Builder, t: &Placement, fill_rows: u16, avail: PieceCounter) -> Vec<SpinSolution> {
@@ -341,12 +419,15 @@ fn search_t(s: &Search, builder: &mut Builder, t: &Placement, fill_rows: u16, av
         if rows.count_ones() < req.required_lines || rows & fill_rows == 0 {
             continue;
         }
+        if s.stopped() {
+            break;
+        }
         // Rows completed by the other pieces before the T.
         let mut esub = other_rows;
         loop {
             let extra = esub;
             search_rows(s, builder, t, rows, extra, fill_rows, avail, &mut seen, &mut out);
-            if esub == 0 {
+            if esub == 0 || s.stopped() {
                 break;
             }
             esub = (esub - 1) & other_rows;
@@ -408,15 +489,19 @@ fn search_rows(
         }
         let corners = (0..open.len()).filter(|&i| choice & (1 << i) != 0).fold(0, |m, i| m | open[i]);
         let cover = Cover { s, extra, line_cells: row_cells, blocked: field | t_mask, required: base_required | corners, avail };
-        let mut sets: Vec<Vec<u32>> = Vec::new();
+        if s.stopped() {
+            return;
+        }
+        // Each set is checked as soon as the cover search finds it, so the first-solution
+        // search can stop early.
         cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen| {
-            let mut key = chosen.to_vec();
-            key.sort_unstable();
-            sets.push(key);
-        });
-        for set in sets {
+            if s.stopped() {
+                return;
+            }
+            let mut set = chosen.to_vec();
+            set.sort_unstable();
             if !seen.insert(set.clone()) || !incidental(s, t, rows | extra, fill_rows, &set) {
-                continue;
+                return;
             }
             // solution-finder adds corner (wall) pieces only while the fill pieces alone leave
             // fewer than three corners.
@@ -431,13 +516,11 @@ fn search_rows(
                     .filter(|&&(dx, dy)| cols.is_filled(t_now.x as i32 + dx, t_now.y as i32 + dy))
                     .count();
                 if corners >= 3 {
-                    continue;
+                    return;
                 }
             }
-            {
-                classify(s, builder, t, rows, extra, &set, avail, out);
-            }
-        }
+            classify(s, builder, t, rows, extra, &set, avail, out);
+        });
     }
 }
 
@@ -456,10 +539,17 @@ fn incidental(s: &Search, t: &Placement, cleared: u16, fill_rows: u16, set: &[u3
 /// Check one fill set: add scaffolds if pieces float, then roofs if the T cannot spin in.
 #[allow(clippy::too_many_arguments)]
 fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, out: &mut Vec<SpinSolution>) {
+    if !s.step() {
+        return;
+    }
     let mut found = Vec::new();
     classify_inner(s, builder, t, rows, extra, set, avail, &mut found);
     // solution-finder applies the necessity filter only together with the roof search.
+    let before = out.len();
     out.extend(found.into_iter().filter(|sol| !s.req.search_roof || all_necessary(s, sol, rows)));
+    if s.first && out[before..].iter().any(|sol| sol.mark == Mark::Spin) {
+        s.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Every piece that does not take part in the T's line clear must be needed: for the
@@ -728,6 +818,9 @@ fn search_scaffold(
     while !level.is_empty() {
         let mut next_level: Vec<Vec<Placed>> = Vec::new();
         for chain in &level {
+            if !s.step() {
+                return found;
+            }
             let mut pieces = fill.to_vec();
             pieces.extend_from_slice(chain);
             let Some(floating) = first_unsupported(field, &pieces, t, height) else {
@@ -836,6 +929,10 @@ fn roof_dfs(
     seen: &mut FxHashSet<Vec<Placed>>,
     found: &mut Vec<Roofed>,
 ) {
+    // The first-solution search needs only one roof.
+    if !c.s.step() || (c.s.first && !found.is_empty()) {
+        return;
+    }
     let height = c.s.req.height;
     let t_mask = mask_of(c.t);
     let cols = Columns::from_grid(filled, height, c.extra);
@@ -916,5 +1013,76 @@ mod tests {
         };
         let solutions = run(&req).unwrap();
         assert_eq!(solutions.iter().filter(|s| s.mark == Mark::Spin).count(), 201);
+    }
+
+    fn docs_field() -> Grid {
+        let rows = ["XXXX______", "XXXXX_____", "XXXXXX____", "XXXXXXX___", "XXXXXXXX__"];
+        let mut field: Grid = 0;
+        for (y, row) in rows.iter().rev().enumerate() {
+            for (x, c) in row.chars().enumerate() {
+                if c == 'X' {
+                    field |= bit(x, y);
+                }
+            }
+        }
+        field
+    }
+
+    /// The first-solution search agrees with the full search on whether a T-spin exists,
+    /// returns one of its solutions, and spends the same steps every time.
+    #[test]
+    fn run_first_finds_a_listed_solution_deterministically() {
+        let movement = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        for (pieces, lines) in [("TIJLOSZ", 2), ("TIJLOSZ", 3), ("TO", 2), ("TSZ", 1), ("IJLOSZT", 1)] {
+            let counter = pieces.chars().fold(PieceCounter::EMPTY, |c, ch| c.add(Piece::from_char(ch).unwrap()));
+            let req = SpinRequest {
+                field: docs_field(),
+                height: 6,
+                fill_bottom: 0,
+                fill_top: 4,
+                required_lines: lines,
+                pieces: counter,
+                search_roof: true,
+                max_roof: None,
+                movement: &movement,
+            };
+            let all: Vec<SpinSolution> = run(&req).unwrap().into_iter().filter(|s| s.mark == Mark::Spin).collect();
+            let first = run_first(&req, u64::MAX - 1).unwrap();
+            assert!(!first.exhausted);
+            assert_eq!(first.solution.is_some(), !all.is_empty(), "{pieces} {lines}");
+            if let Some(sol) = &first.solution {
+                assert!(all.iter().any(|a| a.t == sol.t && a.fill == sol.fill && a.roof == sol.roof), "{pieces} {lines}");
+            }
+            assert_eq!(run_first(&req, u64::MAX - 1).unwrap(), first);
+        }
+    }
+
+    /// A budget that runs out stops the search and says so; a larger one only finds more.
+    #[test]
+    fn run_first_respects_the_budget() {
+        let movement = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let counter = "TIJLOSZ".chars().fold(PieceCounter::EMPTY, |c, ch| c.add(Piece::from_char(ch).unwrap()));
+        let req = SpinRequest {
+            field: docs_field(),
+            height: 6,
+            fill_bottom: 0,
+            fill_top: 4,
+            required_lines: 2,
+            pieces: counter,
+            search_roof: true,
+            max_roof: None,
+            movement: &movement,
+        };
+        let none = run_first(&req, 0).unwrap();
+        assert!(none.solution.is_none() && none.exhausted && none.steps == 0);
+        let full = run_first(&req, u64::MAX - 1).unwrap();
+        assert!(full.solution.is_some());
+        let tight = run_first(&req, full.steps).unwrap();
+        assert_eq!(tight.solution, full.solution);
+        for budget in [1, full.steps / 2, full.steps - 1] {
+            let short = run_first(&req, budget).unwrap();
+            assert!(short.steps <= budget);
+            assert!(short.solution == full.solution || (short.solution.is_none() && short.exhausted), "{budget}");
+        }
     }
 }
