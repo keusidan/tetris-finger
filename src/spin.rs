@@ -87,6 +87,7 @@ impl CellsOf for Placed {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct SpinRequest<'a> {
     /// Fixed blocks.
     pub field: Grid,
@@ -212,12 +213,40 @@ fn pack_piece(p: &Placed, height: usize) -> PackPiece {
     PackPiece { piece: p.piece, rotation: p.rotation, x: p.x, axis_row: p.y as u8, mask, using: rows_of(mask, height), need: p.need() }
 }
 
-struct Search<'a> {
-    req: &'a SpinRequest<'a>,
-    /// Non-T-capable placements avoiding the field.
+/// Placement tables of one field, shared by every query on it.
+struct Tables {
+    /// Placements avoiding the field (the T only when it may fill cells).
     pieces: Vec<Placed>,
     masks: Vec<Grid>,
     by_cell: Vec<Vec<u32>>,
+    /// Every T position avoiding the field.
+    ts: Vec<Placement>,
+    field: Grid,
+}
+
+impl Tables {
+    fn new(field: Grid, height: usize, t_fills: bool) -> Tables {
+        let field = field & area_mask(height);
+        let pieces = all_placements(height, field, |p| p != Piece::T || t_fills, true);
+        let masks: Vec<Grid> = pieces.iter().map(mask_of).collect();
+        let mut by_cell = vec![Vec::new(); height * WIDTH];
+        for (i, &m) in masks.iter().enumerate() {
+            let mut b = m;
+            while b != 0 {
+                by_cell[b.trailing_zeros() as usize].push(i as u32);
+                b &= b - 1;
+            }
+        }
+        let ts = all_placements(height, field, |p| p == Piece::T, false).into_iter().map(|p| p.base).collect();
+        Tables { pieces, masks, by_cell, ts, field }
+    }
+}
+
+struct Search<'a> {
+    req: &'a SpinRequest<'a>,
+    pieces: &'a [Placed],
+    masks: &'a [Grid],
+    by_cell: &'a [Vec<u32>],
     field_def: FieldDef,
     any_order: crate::pattern::Sequences,
     /// Search steps left (see [`run_first`]); `u64::MAX` for a full search.
@@ -295,7 +324,7 @@ impl Cover<'_> {
 
 /// Everything [`run`] and [`run_first`] share: the search tables, the T positions and the
 /// pieces left once the T is taken.
-fn prepare<'a>(req: &'a SpinRequest<'a>, budget: u64, first: bool) -> Result<(Search<'a>, Vec<Placement>, u16, PieceCounter), String> {
+fn check(req: &SpinRequest) -> Result<(), String> {
     if req.height > MAX_HEIGHT {
         return Err(format!("spin supports a margin height up to {MAX_HEIGHT}"));
     }
@@ -305,20 +334,12 @@ fn prepare<'a>(req: &'a SpinRequest<'a>, budget: u64, first: bool) -> Result<(Se
     if full_rows(req.field, req.height) != 0 {
         return Err("Field should not contain filled rows".to_owned());
     }
-    let area = area_mask(req.height);
-    let field = req.field & area;
-    let fill_rows: u16 = (req.fill_bottom..req.fill_top.min(req.height)).fold(0, |r, y| r | 1 << y);
+    Ok(())
+}
 
-    let pieces = all_placements(req.height, field, |p| p != Piece::T || req.pieces.get(Piece::T) >= 2, true);
-    let masks: Vec<Grid> = pieces.iter().map(mask_of).collect();
-    let mut by_cell = vec![Vec::new(); req.height * WIDTH];
-    for (i, &m) in masks.iter().enumerate() {
-        let mut b = m;
-        while b != 0 {
-            by_cell[b.trailing_zeros() as usize].push(i as u32);
-            b &= b - 1;
-        }
-    }
+fn prepare<'a>(req: &'a SpinRequest<'a>, tables: &'a Tables, budget: u64, first: bool) -> (Search<'a>, Vec<Placement>, u16, PieceCounter) {
+    let field = tables.field;
+    let fill_rows: u16 = (req.fill_bottom..req.fill_top.min(req.height)).fold(0, |r, y| r | 1 << y);
     let total = req.pieces.total() as usize;
     let any = crate::pattern::Pattern {
         source: String::new(),
@@ -326,9 +347,9 @@ fn prepare<'a>(req: &'a SpinRequest<'a>, budget: u64, first: bool) -> Result<(Se
     };
     let search = Search {
         req,
-        pieces,
-        masks,
-        by_cell,
+        pieces: &tables.pieces,
+        masks: &tables.masks,
+        by_cell: &tables.by_cell,
         field_def: FieldDef { height: req.height, grid: field },
         any_order: crate::pattern::Sequences::new(vec![any], total.max(1)),
         budget: AtomicU64::new(budget),
@@ -336,20 +357,23 @@ fn prepare<'a>(req: &'a SpinRequest<'a>, budget: u64, first: bool) -> Result<(Se
         first,
     };
 
-    let ts: Vec<Placement> = all_placements(req.height, field, |p| p == Piece::T, false)
-        .into_iter()
-        .map(|p| p.base)
+    let ts: Vec<Placement> = tables
+        .ts
+        .iter()
+        .copied()
         .filter(|t| {
             let rows = rows_of(mask_of(t), req.height);
             rows.count_ones() >= req.required_lines && rows & fill_rows != 0
         })
         .collect();
     let avail = remove(req.pieces, Piece::T);
-    Ok((search, ts, fill_rows, avail))
+    (search, ts, fill_rows, avail)
 }
 
 pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
-    let (search, ts, fill_rows, avail) = prepare(req, u64::MAX, false)?;
+    check(req)?;
+    let tables = Tables::new(req.field, req.height, req.pieces.get(Piece::T) >= 2);
+    let (search, ts, fill_rows, avail) = prepare(req, &tables, u64::MAX, false);
     let mut solutions: Vec<SpinSolution> = ts
         .par_iter()
         .map_init(Builder::new, |builder, t| search_t(&search, builder, t, fill_rows, avail))
@@ -381,11 +405,22 @@ pub struct FirstSpin {
 /// the same request and budget always give the same result on any machine (a wall-clock
 /// limit would not).
 pub fn run_first(req: &SpinRequest, budget: u64) -> Result<FirstSpin, String> {
-    let (search, ts, fill_rows, avail) = prepare(req, budget, true)?;
-    let mut builder = Builder::new();
+    run_first_with(req, budget, &mut Builder::new())
+}
+
+/// [`run_first`] with a caller-owned [`Builder`], so its tables and caches are reused across
+/// calls (one builder per thread). The result does not depend on what the builder saw before.
+pub fn run_first_with(req: &SpinRequest, budget: u64, builder: &mut Builder) -> Result<FirstSpin, String> {
+    check(req)?;
+    let tables = Tables::new(req.field, req.height, req.pieces.get(Piece::T) >= 2);
+    Ok(first_on(req, &tables, budget, builder))
+}
+
+fn first_on(req: &SpinRequest, tables: &Tables, budget: u64, builder: &mut Builder) -> FirstSpin {
+    let (search, ts, fill_rows, avail) = prepare(req, tables, budget, true);
     let mut solution = None;
     for t in &ts {
-        let found = search_t(&search, &mut builder, t, fill_rows, avail);
+        let found = search_t(&search, builder, t, fill_rows, avail);
         if let Some(sol) = found.into_iter().find(|s| s.mark == Mark::Spin) {
             solution = Some(sol);
             break;
@@ -396,7 +431,33 @@ pub fn run_first(req: &SpinRequest, budget: u64) -> Result<FirstSpin, String> {
     }
     let left = search.budget.load(Ordering::Relaxed);
     let exhausted = solution.is_none() && left == 0;
-    Ok(FirstSpin { solution, steps: budget - left, exhausted })
+    FirstSpin { solution, steps: budget - left, exhausted }
+}
+
+/// Several [`run_first`] queries on one field: the placement tables are built once.
+///
+/// `base` fixes the field, heights, fill range and roof settings; each query gives its own
+/// pieces and required lines. A query returns exactly what [`run_first`] returns for the
+/// same request.
+pub struct SpinSession<'a> {
+    base: SpinRequest<'a>,
+    tables: Tables,
+}
+
+impl<'a> SpinSession<'a> {
+    pub fn new(base: SpinRequest<'a>) -> Result<SpinSession<'a>, String> {
+        check(&SpinRequest { pieces: PieceCounter::EMPTY.add(Piece::T), ..base })?;
+        // The T may fill cells whenever a query has two of them; queries with one T skip
+        // those placements because their piece count rejects them.
+        let tables = Tables::new(base.field, base.height, true);
+        Ok(SpinSession { base, tables })
+    }
+
+    pub fn first(&self, pieces: PieceCounter, required_lines: u32, budget: u64, builder: &mut Builder) -> Result<FirstSpin, String> {
+        let req = SpinRequest { pieces, required_lines, ..self.base };
+        check(&req)?;
+        Ok(first_on(&req, &self.tables, budget, builder))
+    }
 }
 
 fn search_t(s: &Search, builder: &mut Builder, t: &Placement, fill_rows: u16, avail: PieceCounter) -> Vec<SpinSolution> {
@@ -1055,6 +1116,38 @@ mod tests {
             }
             assert_eq!(run_first(&req, u64::MAX - 1).unwrap(), first);
         }
+    }
+
+    /// A session query returns exactly what `run_first` returns, steps included, for one-T and
+    /// two-T piece sets alike.
+    #[test]
+    fn session_matches_run_first() {
+        let movement = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let base = SpinRequest {
+            field: docs_field(),
+            height: 6,
+            fill_bottom: 0,
+            fill_top: 4,
+            required_lines: 1,
+            pieces: PieceCounter::EMPTY.add(Piece::T),
+            search_roof: true,
+            max_roof: None,
+            movement: &movement,
+        };
+        let session = SpinSession::new(base).unwrap();
+        let mut builder = Builder::new();
+        for pieces in ["T", "TO", "TIJ", "TSZL", "TIJLOS", "TIJLOSZ", "TTIJLO", "TTSZ"] {
+            let counter = pieces.chars().fold(PieceCounter::EMPTY, |c, ch| c.add(Piece::from_char(ch).unwrap()));
+            for lines in [1, 2, 3] {
+                for budget in [0, 50, 500, 5000, u64::MAX - 1] {
+                    let req = SpinRequest { pieces: counter, required_lines: lines, ..base };
+                    let alone = run_first(&req, budget).unwrap();
+                    let shared = session.first(counter, lines, budget, &mut builder).unwrap();
+                    assert_eq!(alone, shared, "{pieces} {lines} {budget}");
+                }
+            }
+        }
+        assert!(session.first(PieceCounter::EMPTY.add(Piece::O), 2, 100, &mut builder).is_err());
     }
 
     /// A budget that runs out stops the search and says so; a larger one only finds more.
