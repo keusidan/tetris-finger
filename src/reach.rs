@@ -216,6 +216,24 @@ impl Movement {
         out
     }
 
+    /// Every position where the piece fits and rests on the stack or the floor, whether or not
+    /// it can be reached (a superset of [`Movement::locked_raw`], same order).
+    pub fn resting_raw(cols: &Columns, piece: Piece) -> Vec<Placement> {
+        let mut out = Vec::new();
+        for rotation in Rotation::ALL {
+            let free = Self::free_map(cols, piece, rotation);
+            for x in 0..WIDTH {
+                let mut bits = free[x] & !(free[x] << 1);
+                while bits != 0 {
+                    let y = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    out.push(Placement { piece, rotation, x: x as i8, y: y as i8 });
+                }
+            }
+        }
+        out
+    }
+
     /// All positions reachable from above `height` (the clear line) on this field.
     pub fn reach_map(&self, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
         if self.hard_only(piece) {

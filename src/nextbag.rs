@@ -25,6 +25,8 @@ pub const ORDERS: usize = 5040;
 pub const WORDS: usize = ORDERS.div_ceil(64);
 /// No piece in hold.
 pub const NO_HOLD: u8 = 7;
+/// Undrawn pieces up to which an answer fits in a `u128` (5! = 120 orders).
+const SMALL: usize = 5;
 const FACT: [usize; 8] = [1, 1, 2, 6, 24, 120, 720, 5040];
 
 /// What counts as success.
@@ -53,13 +55,34 @@ pub fn order(mut index: usize) -> [Piece; 7] {
 }
 
 /// Does the field allow the T-spin right now?
+///
+/// Candidates are found from the shape alone (the T rests, clears exactly `lines` rows, three
+/// corners filled); the reach map of the T is only worked out when one is left.
 pub fn tspin_now(movement: &Movement, cols: &Columns, goal: &Goal) -> bool {
+    let corner = |t: &Placement, dx: i32, dy: i32| cols.is_filled(t.x as i32 + dx, t.y as i32 + dy);
+    let candidates: Vec<Placement> = Movement::resting_raw(cols, Piece::T)
+        .into_iter()
+        .filter(|t| {
+            [(-1, 1), (1, 1), (1, -1), (-1, -1)]
+                .iter()
+                .filter(|&&(dx, dy)| corner(t, dx, dy))
+                .count()
+                >= 3
+        })
+        .filter(|t| {
+            let mut after = *cols;
+            after.put(t);
+            after.full_rows().count_ones() == goal.lines
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
     let top = cols.height();
-    let mut map = None;
-    for t in movement.locked_placements(cols, Piece::T, top) {
-        let mut after = *cols;
-        after.put(&t);
-        if after.full_rows().count_ones() != goal.lines {
+    let mut map = Some(movement.reach_map(cols, Piece::T, top));
+    let reach = map.unwrap();
+    for t in candidates {
+        if reach.pos[t.rotation.index()][t.x as usize] >> t.y & 1 == 0 {
             continue;
         }
         match movement.tspin(cols, &t, top, &mut map) {
@@ -87,8 +110,8 @@ pub fn feasible(cols: &Columns, hold: u8, undrawn: u8, lines: u32) -> bool {
 /// Fields after placing a non-T piece, flat fields first.
 fn children(movement: &Movement, cols: &Columns, piece: Piece, goal: &Goal) -> Vec<Columns> {
     let top = cols.height();
-    let mut out: Vec<Columns> = Vec::new();
-    for p in movement.locked_placements(cols, piece, top) {
+    let mut out: Vec<(i32, Columns)> = Vec::new();
+    for p in movement.locked_raw(cols, piece, top) {
         if p.cells().iter().any(|&(_, y)| y as usize >= goal.height) {
             continue;
         }
@@ -100,17 +123,17 @@ fn children(movement: &Movement, cols: &Columns, piece: Piece, goal: &Goal) -> V
             }
             after.clear_lines();
         }
-        out.push(after);
-    }
-    out.sort_unstable_by_key(|c| c.0);
-    out.dedup();
-    out.sort_by_cached_key(|c| {
-        let hs: [i32; 10] = std::array::from_fn(|x| 32 - c.0[x].leading_zeros() as i32);
-        let holes: i32 = (0..10).map(|x| hs[x] - c.0[x].count_ones() as i32).sum();
+        let hs: [i32; 10] = std::array::from_fn(|x| 32 - after.0[x].leading_zeros() as i32);
+        let holes: i32 = (0..10)
+            .map(|x| hs[x] - after.0[x].count_ones() as i32)
+            .sum();
         let bump: i32 = (0..9).map(|x| (hs[x] - hs[x + 1]).abs()).sum();
-        8 * holes + bump + 2 * hs.iter().max().unwrap()
-    });
-    out
+        out.push((8 * holes + bump + 2 * hs.iter().max().unwrap(), after));
+    }
+    // Equal fields have equal scores, so they end up next to each other.
+    out.sort_unstable_by_key(|e| (e.0, e.1 .0));
+    out.dedup();
+    out.into_iter().map(|(_, c)| c).collect()
 }
 
 /// OR the first `n` bits of `src` into `dst` at bit `at`.
@@ -129,6 +152,7 @@ struct Search<'a> {
     memo: FxHashMap<(Columns, u8, u8), (Vec<u64>, Vec<u64>)>,
     spin: FxHashMap<Columns, bool>,
     kids: FxHashMap<(Columns, u8), std::rc::Rc<Vec<Columns>>>,
+    small: FxHashMap<(Columns, u8, u8), (u128, u128)>,
 }
 
 impl Search<'_> {
@@ -153,6 +177,83 @@ impl Search<'_> {
         ));
         self.kids.insert((*cols, piece), v.clone());
         v
+    }
+
+    /// [`Search::solve`] for at most [`SMALL`] undrawn pieces: the answer fits in a `u128`, so
+    /// nothing is allocated.
+    fn solve_small(&mut self, cols: &Columns, hold: u8, undrawn: u8, demand: u128) -> u128 {
+        let n = undrawn.count_ones() as usize;
+        if !feasible(cols, hold, undrawn, self.goal.lines) {
+            return 0;
+        }
+        let key = (*cols, hold, undrawn);
+        let (done, mut out) = self.small.get(&key).copied().unwrap_or((0, 0));
+        let need = demand & !done;
+        if need == 0 {
+            return out;
+        }
+        if n == 0 {
+            if hold == 0 && self.spin(cols) {
+                out = 1;
+            }
+        } else {
+            let sub = FACT[n - 1];
+            let mask = (1u128 << sub) - 1;
+            let mut j = 0;
+            for c in 0..7u8 {
+                if undrawn & (1 << c) == 0 {
+                    continue;
+                }
+                let at = j * sub;
+                j += 1;
+                let rest = undrawn & !(1 << c);
+                // Orders starting with `c` still open.
+                let open = |out: u128| (need & !out) >> at & mask;
+                let mut d = open(out);
+                if d == 0 {
+                    continue;
+                }
+                let take =
+                    |s: &mut Self, out: &mut u128, d: &mut u128, a: &Columns, h: u8| -> bool {
+                        let r = s.solve_small(a, h, rest, *d) & *d;
+                        *out |= r << at;
+                        *d = open(*out);
+                        *d == 0
+                    };
+                if c == 0 {
+                    if self.spin(cols) {
+                        out |= d << at;
+                        continue;
+                    }
+                } else {
+                    let mut closed = false;
+                    for a in self.kids(cols, c).iter() {
+                        if take(self, &mut out, &mut d, a, hold) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
+                        continue;
+                    }
+                }
+                if hold == NO_HOLD {
+                    take(self, &mut out, &mut d, cols, c);
+                } else if hold == 0 {
+                    if self.spin(cols) {
+                        out |= d << at;
+                    }
+                } else {
+                    for a in self.kids(cols, hold).iter() {
+                        if take(self, &mut out, &mut d, a, c) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.small.insert(key, (done | need, out));
+        out
     }
 
     /// Orders of `undrawn` that succeed with `hold` held and nothing current; works out at
@@ -207,8 +308,18 @@ impl Search<'_> {
                             a: &Columns,
                             h: u8|
                  -> bool {
-                    let r = s.solve(a, h, rest, d);
-                    let r: Vec<u64> = r.iter().zip(d.iter()).map(|(x, y)| x & y).collect();
+                    let r: Vec<u64> = if (rest.count_ones() as usize) <= SMALL {
+                        let q = d[0] as u128 | (d.get(1).copied().unwrap_or(0) as u128) << 64;
+                        let r = s.solve_small(a, h, rest, q);
+                        vec![
+                            r as u64 & d[0],
+                            (r >> 64) as u64 & d.get(1).copied().unwrap_or(0),
+                        ][..d.len()]
+                            .to_vec()
+                    } else {
+                        let r = s.solve(a, h, rest, d);
+                        r.iter().zip(d.iter()).map(|(x, y)| x & y).collect()
+                    };
                     or_at(out, &r, sub, at);
                     *d = open(out);
                     d.iter().all(|&w| w == 0)
@@ -263,6 +374,7 @@ pub fn orders(movement: &Movement, field: &Columns, goal: &Goal) -> Vec<u64> {
         memo: FxHashMap::default(),
         spin: FxHashMap::default(),
         kids: FxHashMap::default(),
+        small: FxHashMap::default(),
     };
     let mut bits = search.solve(field, NO_HOLD, 0x7f, &[u64::MAX; WORDS]);
     bits[WORDS - 1] &= (1u64 << (ORDERS % 64)) - 1;
@@ -361,5 +473,58 @@ mod tests {
         let f = rows(&["XXXXX_XXXX", "XXXX_XXXXX", "XXXXX_XXXX"]);
         let bits = orders(&m, &f, &goal);
         assert_eq!(bits.iter().map(|w| w.count_ones()).sum::<u32>(), 0);
+    }
+
+    /// The shape-first T-spin check agrees with trying every reachable locking T.
+    #[test]
+    fn tspin_now_matches_full_search() {
+        let reference = |m: &Movement, cols: &Columns, goal: &Goal| {
+            let top = cols.height();
+            let mut map = None;
+            m.locked_placements(cols, Piece::T, top).iter().any(|t| {
+                let mut after = *cols;
+                after.put(t);
+                if after.full_rows().count_ones() != goal.lines {
+                    return false;
+                }
+                match m.tspin(cols, t, top, &mut map) {
+                    TSpin::Regular => true,
+                    TSpin::Mini => goal.mini,
+                    _ => false,
+                }
+            })
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for system in [RotationSystem::srs(), RotationSystem::tetrio_srs()] {
+            let m = Movement::new(system, DropType::Softdrop).unwrap();
+            let mut hits = 0;
+            for _ in 0..4000 {
+                // Four dense rows with a few random gaps, over a ragged top.
+                let mut cols = Columns::default();
+                for x in 0..10 {
+                    let dense = (next() as u32 | next() as u32) & 0b1111;
+                    let top = (next() as u32 & next() as u32) & 0b110000;
+                    cols.0[x] = dense | top;
+                }
+                for (lines, mini) in [(1, false), (2, false), (2, true), (3, false)] {
+                    let goal = Goal {
+                        lines,
+                        mini,
+                        height: 6,
+                        clears_before: true,
+                    };
+                    let got = tspin_now(&m, &cols, &goal);
+                    assert_eq!(got, reference(&m, &cols, &goal), "{cols:?} {goal:?}");
+                    hits += got as u32;
+                }
+            }
+            assert!(hits > 30, "too few T-spins in the sample: {hits}");
+        }
     }
 }
