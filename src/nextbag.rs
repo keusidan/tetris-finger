@@ -27,6 +27,16 @@ pub const WORDS: usize = ORDERS.div_ceil(64);
 pub const NO_HOLD: u8 = 7;
 /// Undrawn pieces up to which an answer fits in a `u128` (5! = 120 orders).
 const SMALL: usize = 5;
+/// Memo size up to which states with one piece left are kept too; beyond it they are redone
+/// (they would be most of a large table, and are cheap from the caches).
+const LEAF_MEMO: usize = 6_000_000;
+/// Entries after which the T-spin and children caches start over (they only save time; the
+/// children lists dominate memory: about 40 bytes per field).
+const SPIN_CAP: usize = 8_000_000;
+const KIDS_CAP: usize = 2_000_000;
+/// Entries of the small-state memo (80 bytes each) after which it starts over, so that one
+/// search stays within a few GB; a search that needs more only gets slower.
+const SMALL_CAP: usize = 32_000_000;
 const FACT: [usize; 8] = [1, 1, 2, 6, 24, 120, 720, 5040];
 
 /// What counts as success.
@@ -161,6 +171,9 @@ impl Search<'_> {
             return b;
         }
         let b = tspin_now(self.movement, cols, &self.goal);
+        if self.spin.len() >= SPIN_CAP {
+            self.spin.clear();
+        }
         self.spin.insert(*cols, b);
         b
     }
@@ -175,6 +188,9 @@ impl Search<'_> {
             Piece::from_index(piece as usize),
             &self.goal,
         ));
+        if self.kids.len() >= KIDS_CAP {
+            self.kids.clear();
+        }
         self.kids.insert((*cols, piece), v.clone());
         v
     }
@@ -252,7 +268,12 @@ impl Search<'_> {
                 }
             }
         }
-        self.small.insert(key, (done | need, out));
+        if n >= 2 || self.small.len() < LEAF_MEMO {
+            if self.small.len() >= SMALL_CAP {
+                self.small.clear();
+            }
+            self.small.insert(key, (done | need, out));
+        }
         out
     }
 
