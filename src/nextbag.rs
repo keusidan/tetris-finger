@@ -12,15 +12,12 @@
 //! it only works out the orders a parent still needs and tries flat fields first, so a good
 //! field is settled after a few placements. A sound bound prunes states that cannot clear the
 //! rows any more: two adjacent rows whose empty cells exceed 4 per remaining non-T piece plus
-//! the T's own 4. The GPU version (feature `gpu`) expands every state level by level instead.
+//! the T's own 4.
 
 use crate::field::Columns;
 use crate::piece::{Piece, Placement};
 use crate::reach::{Movement, TSpin};
 use rustc_hash::FxHashMap;
-
-#[cfg(any(feature = "gpu", feature = "gpu-emu"))]
-pub mod gpu;
 
 /// Orders of one bag: 7!.
 pub const ORDERS: usize = 5040;

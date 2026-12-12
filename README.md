@@ -13,7 +13,7 @@
 | `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致。11 ケースは標準出力・表まで `tests/compat` で確認 |
 | `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
 | `ren` (`combo`) | REN が続く置き方 | REN 数ごとの手順まで一致 |
-| `nextbag` | 盤面から次の 1 巡（7 ミノ）の全 5040 順のうち T スピンを打てる順の数（`-g` で GPU） | （独自） |
+| `nextbag` | 盤面から次の 1 巡（7 ミノ）の全 5040 順のうち T スピンを打てる順の数 | （独自） |
 | `lut` | 4 ライン PC の表の作成・確認 | （独自） |
 | `util seq` / `util fumen` | パターン展開・ホールド順 / テト譜の変換 | どちらも標準出力が**行単位で完全一致**（`tests/compat`、`util seq` は 20 ケース、`util fumen` は 9 ケース） |
 | `util fig` | テト譜を GIF / PNG に変換（ネクスト・ホールド・テーマ・ページ範囲） | 全フレームの**ピクセルが一致**（21 ケース、`tests/compat`） |
@@ -102,12 +102,7 @@ tetris-finger nextbag -t v115@vhG5IJTbB/qB0pBGsBatBFmB      # => fumen  5040  50
 tetris-finger nextbag -i fumens.txt -K tetrio-srs -d softdrop180
 ```
 
-- CPU 版は（盤面・ホールド・未出のミノ）をメモ化した深さ優先探索で、親がまだ必要な順だけを調べ、平らな盤面から試します。
-- `-g`（`cargo build --release --features gpu`、NVIDIA GPU）は全状態を 1 段ずつ展開する版です。
-  カーネル（`src/nextbag/kernels.cu`）は実行時に NVRTC でコンパイルし、CUDA ドライバも実行時に読み込みます。
-  盤面は 6 行まで、ドロップは softdrop / softdrop180 のみです。
-- `--features gpu-emu` では同じカーネルを C++ として CPU で動かし、`cargo test --release --features gpu-emu nextbag`
-  で CPU 版と結果が一致することを確認します（GPU なしで確認できます）。
+- 探索は（盤面・ホールド・未出のミノ）をメモ化した深さ優先探索で、親がまだ必要な順だけを調べ、平らな盤面から試します。
 
 ### 実装していないもの・違い
 

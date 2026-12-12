@@ -14,16 +14,6 @@ png = "0.18.1"
 rayon = "1.10"
 regex = "1"
 rustc-hash = "2"
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-12040", "dynamic-loading"] }
-
-[build-dependencies]
-cc = { version = "1", optional = true }
-
-[features]
-# `nextbag --gpu`: NVIDIA GPUs (CUDA driver and NVRTC are loaded at run time).
-gpu = ["dep:cudarc"]
-# The GPU kernels compiled as C++ and run on the CPU (tests without a GPU).
-gpu-emu = ["dep:cc"]
 
 [profile.release]
 lto = "fat"

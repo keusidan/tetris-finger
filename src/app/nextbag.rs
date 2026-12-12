@@ -15,8 +15,6 @@ pub const SPEC: Spec = &[
     ("m", "mini", Kind::Value),
     ("ht", "height", Kind::Value),
     ("cb", "clears-before", Kind::Value),
-    ("g", "gpu", Kind::Flag),
-    ("gd", "gpu-device", Kind::Value),
     ("th", "threads", Kind::Value),
 ];
 
@@ -28,9 +26,7 @@ const ABOUT: &str = "bag orders (of 5040, hold, all known) that reach a T-spin f
     -l            rows the T-spin clears (default 2: T-spin double)
     -m yes|no     accept T-spin minis (default no)
     -ht           the other pieces stay below this many rows (default 6)
-    -cb yes|no    rows may be cleared before the T (default yes)
-    -g            run on an NVIDIA GPU (build with --features gpu); fields up to 6 rows,
-                  softdrop / softdrop180; -gd picks the device (default 0)";
+    -cb yes|no    rows may be cleared before the T (default yes)";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let opts = Opts::parse(SPEC, args)?;
@@ -75,9 +71,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             bits.iter().map(|w| w.count_ones()).sum::<u32>()
         );
     };
-    if opts.has("gpu") {
-        return run_gpu(&opts, &movement, &goal, &inputs, &fields, print);
-    }
     let pool = thread_pool(&opts)?;
     pool.install(|| {
         use rayon::prelude::*;
@@ -93,36 +86,4 @@ pub fn run(args: &[String]) -> Result<(), String> {
         std::mem::drop(done);
     });
     Ok(())
-}
-
-#[cfg(feature = "gpu")]
-fn run_gpu(
-    opts: &Opts,
-    movement: &tetris_finger::reach::Movement,
-    goal: &Goal,
-    inputs: &[String],
-    fields: &[Columns],
-    print: impl Fn(&str, &[u64]),
-) -> Result<(), String> {
-    use tetris_finger::nextbag::gpu::{Runner, cuda::Cuda};
-    let ordinal = opts.int("gpu-device")?.unwrap_or(0).max(0) as usize;
-    eprintln!("GPU {ordinal}: {}", Cuda::device_name(ordinal)?);
-    let mut runner = Runner::new(Cuda::new(ordinal)?, movement, goal)?;
-    for (f, field) in inputs.iter().zip(fields) {
-        let bits = runner.orders(field)?;
-        print(f, &bits);
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "gpu"))]
-fn run_gpu(
-    _: &Opts,
-    _: &tetris_finger::reach::Movement,
-    _: &Goal,
-    _: &[String],
-    _: &[Columns],
-    _: impl Fn(&str, &[u64]),
-) -> Result<(), String> {
-    Err("this build has no GPU support (cargo build --release --features gpu)".to_owned())
 }

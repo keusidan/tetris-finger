@@ -32,7 +32,7 @@ COMMANDS:
     ren       Placements that keep the combo (REN) going the longest
     setup     Every way to fill the given cells (fill / margin / free)
     spin      Piece sets that complete a T-spin (with roof search)
-    nextbag   Bag orders that reach a T-spin from each field (CPU or GPU)
+    nextbag   Bag orders that reach a T-spin from each field
     verify    verify kicks: fumens of the wall-kick test positions
     lut       Build / inspect the 4-line perfect-clear table (speeds up path / percent)
     util      util seq (expand patterns / hold orders), util fumen (reduce, filter, ...)
