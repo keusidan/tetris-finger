@@ -313,12 +313,20 @@ DEV u64 mix(u64 k) {
     return k;
 }
 
+// Once a table has overflowed its level is run again with a larger table, so further
+// inserts into it are skipped: probing a nearly full table would cost O(cap) each.
+DEV int overflowed(const u64 *ctx, int table) {
+    return ((volatile const u64 *)ctx[C_OVF])[table] != 0;
+}
+
 DEV void insert(const u64 *ctx, int table, u64 key) {
+    if (overflowed(ctx, table)) return;
     u64 *keys = (u64 *)ctx[C_KEYS + table];
     u64 cap = ctx[C_CAPS + table];
     u64 mask = cap - 1;
     u64 i = mix(key) & mask;
     for (u64 probe = 0; probe < cap; probe++) {
+        if ((probe & 63) == 63 && overflowed(ctx, table)) return;
         u64 k = keys[i];
         if (k == key) return;
         if (k == 0) {
