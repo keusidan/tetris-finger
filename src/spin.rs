@@ -288,6 +288,10 @@ struct Cover<'s> {
     blocked: Grid,
     required: Grid,
     avail: PieceCounter,
+    /// Cells of the cleared rows outside the fill range (0 when there are none) and of the
+    /// cleared rows inside it: a piece touching the former must also touch the latter.
+    outside: Grid,
+    inside: Grid,
 }
 
 impl Cover<'_> {
@@ -306,7 +310,9 @@ impl Cover<'_> {
         }
         for &i in &self.s.by_cell[uncovered.trailing_zeros() as usize] {
             let m = self.s.masks[i as usize];
-            if m & (used | self.blocked) != 0 || self.s.pieces[i as usize].need() & !self.extra != 0
+            if m & (used | self.blocked) != 0
+                || (m & self.outside != 0 && m & self.inside == 0)
+                || self.s.pieces[i as usize].need() & !self.extra != 0
                 || (self.s.pieces[i as usize].need() != 0 && m & self.line_cells != 0)
             {
                 continue;
@@ -513,6 +519,10 @@ fn search_rows(
     let field = s.field_def.grid;
     let t_mask = mask_of(t);
     let full = rows | extra;
+    // `incidental` rejects every set when the T itself breaks its rule.
+    if t_mask & row_mask(full & !fill_rows, height) != 0 && t_mask & row_mask(full & fill_rows, height) == 0 {
+        return;
+    }
     let row_cells = row_mask(full, height);
     let base_required = row_cells & !field & !t_mask;
     if base_required.count_ones() > 4 * avail.total() {
@@ -549,7 +559,16 @@ fn search_rows(
             continue;
         }
         let corners = (0..open.len()).filter(|&i| choice & (1 << i) != 0).fold(0, |m, i| m | open[i]);
-        let cover = Cover { s, extra, line_cells: row_cells, blocked: field | t_mask, required: base_required | corners, avail };
+        let cover = Cover {
+            s,
+            extra,
+            line_cells: row_cells,
+            blocked: field | t_mask,
+            required: base_required | corners,
+            avail,
+            outside: row_mask(full & !fill_rows, height),
+            inside: row_mask(full & fill_rows, height),
+        };
         if s.stopped() {
             return;
         }
@@ -900,8 +919,19 @@ fn search_scaffold(
             let floating_rows = rows_of(own, height);
             let under = floating.cells().iter().filter(|c| c.1 > 0).fold(0, |g, &(x, y)| g | bit(x as usize, y as usize - 1)) & !own;
             let mut visited: FxHashSet<Placed> = FxHashSet::default();
-            for (i, &m) in s.masks.iter().enumerate() {
-                if m & under == 0 || m & occupied != 0 {
+            // Placements touching a cell under the floating piece, in table order.
+            let mut candidates: Vec<u32> = Vec::new();
+            let mut cells = under;
+            while cells != 0 {
+                candidates.extend_from_slice(&s.by_cell[cells.trailing_zeros() as usize]);
+                cells &= cells - 1;
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            for &i in &candidates {
+                let i = i as usize;
+                let m = s.masks[i];
+                if m & occupied != 0 {
                     continue;
                 }
                 let p = s.pieces[i];
