@@ -987,6 +987,9 @@ fn search_roof(
 ) -> Vec<Roofed> {
     let height = s.req.height;
     let t_mask = mask_of(t);
+    if !s.req.movement.tspin_possible_with_more_blocks(&Columns::from_grid(filled, height, extra), &visible(t, height, extra), height) {
+        return Vec::new();
+    }
     let candidates: Vec<Placed> =
         all_placements(height, filled | t_mask | forbidden, |p| remaining.get(p) > 0, true).into_iter().filter(|p| p.need() & !extra == 0).collect();
 
@@ -1031,6 +1034,11 @@ fn roof_dfs(
         let mut key = chosen.clone();
         key.sort();
         if !seen.insert(key.clone()) {
+            return;
+        }
+        // Roof pieces only add blocks: when no T-spin is possible even with more blocks, neither
+        // this set nor any larger one is a roof. ([`search_roof`] checks the empty set.)
+        if !c.s.req.movement.tspin_possible_with_more_blocks(&cols, &visible(c.t, height, c.extra), height) {
             return;
         }
         let (kind, name) = t_spin(c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);

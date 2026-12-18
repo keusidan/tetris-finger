@@ -236,6 +236,13 @@ impl Movement {
 
     /// All positions reachable from above `height` (the clear line) on this field.
     pub fn reach_map(&self, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        self.reach_map_kicks(cols, piece, height, false)
+    }
+
+    /// [`Movement::reach_map`], or with `all_kicks` a looser map where a rotation takes every
+    /// kick that fits, not only the first. The looser map contains the real one, and it only
+    /// shrinks when blocks are added (every move it allows stays allowed on fewer blocks).
+    fn reach_map_kicks(&self, cols: &Columns, piece: Piece, height: usize, all_kicks: bool) -> ReachMap {
         if self.hard_only(piece) {
             return Self::harddrop_map(cols, piece, height);
         }
@@ -306,7 +313,9 @@ impl Movement {
                         if ok == 0 {
                             continue;
                         }
-                        rest &= !ok;
+                        if !all_kicks {
+                            rest &= !ok;
+                        }
                         let moved = (if ky >= 0 { ok << ky } else { ok >> -ky }) & band;
                         let slot = &mut reach.pos[t][tx as usize];
                         if moved & !*slot != 0 {
@@ -426,6 +435,30 @@ impl Movement {
         forms
     }
 
+    /// `false` when a T locking at `placement` cannot be a T-spin on this board, nor on any
+    /// board that only adds blocks (outside the T): the T must reach the slot, and some kick
+    /// source of a rotation into it must be reachable, and both only get harder with more
+    /// blocks. Corners and earlier kicks are left out, as added blocks can supply them.
+    pub fn tspin_possible_with_more_blocks(&self, cols: &Columns, placement: &Placement, height: usize) -> bool {
+        if placement.piece != Piece::T || self.hard_only(Piece::T) {
+            return false;
+        }
+        let loose = self.reach_map_kicks(cols, Piece::T, height, true);
+        let (x, y) = (placement.x as i32, placement.y as i32);
+        let reached = Self::harddrop_reachable(cols, placement)
+            || self.equivalents[placement.piece.index()][placement.rotation.index()]
+                .iter()
+                .any(|&(rotation, dx, dy)| loose.contains_exact(rotation, x + dx as i32, y + dy as i32));
+        if !reached {
+            return false;
+        }
+        self.directions.iter().any(|&direction| {
+            Rotation::ALL.into_iter().filter(|&r| direction.apply(r) == placement.rotation).any(|from| {
+                self.system.kicks(Piece::T, from, direction).iter().any(|&(kx, ky)| loose.contains_exact(from, x - kx as i32, y - ky as i32))
+            })
+        })
+    }
+
     /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?
     pub fn reachable(
         &self,
@@ -493,6 +526,61 @@ mod tests {
         // An open slot (no corners) is not a spin.
         let (open, h2) = cols(&["__________", "__________", "___XXXXXXX", "X_XXXXXXXX"]);
         assert_eq!(m.tspin(&open, &Placement { piece: Piece::T, rotation: Rotation::Spawn, x: 1, y: 2 }, h2, &mut None), TSpin::None);
+    }
+
+    #[test]
+    fn tspin_bound_with_more_blocks() {
+        let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let t = Placement { piece: Piece::T, rotation: Rotation::Reverse, x: 1, y: 1 };
+        let (c, h) = cols(&["__________", "X_________", "___XXXXXXX", "X_XXXXXXXX"]);
+        assert!(m.tspin_possible_with_more_blocks(&c, &t, h));
+        // A slot under a full roof cannot be reached, whatever is added.
+        let (sealed, h2) = cols(&["XXXXXXXXXX", "X___XXXXXX", "XX_XXXXXXX"]);
+        let t2 = Placement { piece: Piece::T, rotation: Rotation::Reverse, x: 2, y: 1 };
+        assert!(!m.tspin_possible_with_more_blocks(&sealed, &t2, h2));
+        assert_eq!(m.tspin(&sealed, &t2, h2, &mut None), TSpin::None);
+    }
+
+    /// The bound is sound: once it says no on a board, adding blocks keeps it no, and a board it
+    /// says no to has no T-spin.
+    #[test]
+    fn tspin_bound_holds_when_blocks_are_added() {
+        let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let base = ["__________", "__________", "__________", "X_________", "___XXXXXXX", "X_XXXXXXXX"];
+        let t = Placement { piece: Piece::T, rotation: Rotation::Reverse, x: 1, y: 1 };
+        let t_cells: Vec<(i8, i8)> = t.cells().to_vec();
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let (mut said_no, mut spins) = (0, 0);
+        for _ in 0..3000 {
+            let mut rows: Vec<Vec<u8>> = base.iter().map(|r| r.as_bytes().to_vec()).collect();
+            let mut boards = Vec::new();
+            for _ in 0..4 {
+                let (x, y) = ((next() % 10) as usize, (next() % 4) as usize);
+                if !t_cells.contains(&(x as i8, (5 - y) as i8)) {
+                    rows[y][x] = b'X';
+                }
+                boards.push(rows.iter().map(|r| String::from_utf8(r.clone()).unwrap()).collect::<Vec<_>>());
+            }
+            let mut no = false;
+            for b in &boards {
+                let refs: Vec<&str> = b.iter().map(|r| r.as_str()).collect();
+                let (c, h) = cols(&refs);
+                let possible = m.tspin_possible_with_more_blocks(&c, &t, h);
+                assert!(!(no && possible), "bound grew when blocks were added: {b:?}");
+                no |= !possible;
+                let spin = m.tspin(&c, &t, h, &mut None) != TSpin::None;
+                assert!(possible || !spin, "bound said no to a T-spin: {b:?}");
+                said_no += !possible as usize;
+                spins += spin as usize;
+            }
+        }
+        assert!(said_no > 0 && spins > 0);
     }
 
     #[test]
