@@ -151,6 +151,20 @@ impl Packer {
     /// Depth-first enumeration of all covers extending `task`.
     /// Only covers that admit an order of line clears are reported.
     pub fn search(&self, task: &PackTask, counters: &CounterFilter, on_cover: &mut impl FnMut(&[u32])) {
+        self.search_while(task, counters, &mut |chosen| {
+            on_cover(chosen);
+            true
+        });
+    }
+
+    /// Like [`Packer::search`], but stops as soon as `on_cover` returns `false` (for callers
+    /// that only need one cover with some property). Returns `false` when it stopped early.
+    pub fn search_while(&self, task: &PackTask, counters: &CounterFilter, on_cover: &mut impl FnMut(&[u32]) -> bool) -> bool {
+        // Pieces placed plus empty cells / 4 stays the same down the search: when it exceeds every
+        // allowed multiset, there is no cover.
+        if task.counter.total() as u32 + (self.area & !task.filled).count_ones().div_ceil(4) > counters.max_total() {
+            return true;
+        }
         let mut chosen = task.chosen.clone();
         let mut separated: Vec<(u16, u16)> = chosen
             .iter()
@@ -158,7 +172,7 @@ impl Packer {
             .filter(|p| p.need != 0)
             .map(|p| (p.need, p.using))
             .collect();
-        self.search_rec(task.filled, task.counter, counters, &mut chosen, &mut separated, on_cover);
+        self.search_rec(task.filled, task.counter, counters, &mut chosen, &mut separated, on_cover)
     }
 
     fn search_rec(
@@ -168,15 +182,14 @@ impl Packer {
         counters: &CounterFilter,
         chosen: &mut Vec<u32>,
         separated: &mut Vec<(u16, u16)>,
-        on_cover: &mut impl FnMut(&[u32]),
-    ) {
+        on_cover: &mut impl FnMut(&[u32]) -> bool,
+    ) -> bool {
         let empty = self.area & !filled;
         if empty == 0 {
-            on_cover(chosen);
-            return;
+            return on_cover(chosen);
         }
         if !parity_feasible(empty, counter, counters) {
-            return;
+            return true;
         }
         // Piece types already checked against the counters at this node, and those allowed.
         let (mut checked, mut allowed) = (0u8, 0u8);
@@ -210,12 +223,16 @@ impl Packer {
                 continue;
             }
             chosen.push(index);
-            self.search_rec(filled | p.mask, next_counter, counters, chosen, separated, on_cover);
+            let go_on = self.search_rec(filled | p.mask, next_counter, counters, chosen, separated, on_cover);
             chosen.pop();
             if p.need != 0 {
                 separated.pop();
             }
+            if !go_on {
+                return false;
+            }
         }
+        true
     }
 
     /// Every empty cell next to the piece just placed can still be covered by some piece
@@ -349,6 +366,46 @@ mod tests {
         }
         assert_eq!(covers.len(), 1);
         assert_eq!(packer.pieces[covers[0][0] as usize].piece, Piece::I);
+    }
+
+    #[test]
+    fn search_while_stops_at_the_first_false() {
+        let f = FieldDef::from_rows(&["XXXX______", "XXXX______"], 2).unwrap();
+        let packer = Packer::new(&f);
+        let all = CounterFilter::new(vec![PieceCounter(0x000f_0f0f_0f0f_0f0f)]);
+        let tasks = packer.split(&all, 1);
+        let mut every = 0;
+        for task in &tasks {
+            packer.search(task, &all, &mut |_| every += 1);
+        }
+        assert!(every > 1);
+        let mut seen = 0;
+        let mut all_done = true;
+        for task in &tasks {
+            all_done &= packer.search_while(task, &all, &mut |_| {
+                seen += 1;
+                seen < 2
+            });
+            if !all_done {
+                break;
+            }
+        }
+        assert!(!all_done);
+        assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn too_few_pieces_means_no_cover() {
+        // 8 empty cells, at most one piece.
+        let f = FieldDef::from_rows(&["XX____XXXX", "XXXX____XX"], 2).unwrap();
+        let packer = Packer::new(&f);
+        let one = CounterFilter::new(vec![PieceCounter::EMPTY.add(Piece::I)]);
+        assert_eq!(one.max_total(), 1);
+        let mut n = 0;
+        for task in packer.split(&one, 1) {
+            packer.search(&task, &one, &mut |_| n += 1);
+        }
+        assert_eq!(n, 0);
     }
 
     #[test]

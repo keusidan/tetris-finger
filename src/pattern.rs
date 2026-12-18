@@ -470,6 +470,11 @@ impl CounterFilter {
         filter
     }
 
+    /// Most pieces in any allowed multiset.
+    pub fn max_total(&self) -> u32 {
+        self.maximal.iter().map(|c| c.total() as u32).max().unwrap_or(0)
+    }
+
     /// Largest count of each piece over all allowed multisets.
     #[inline]
     pub fn max_counts(&self) -> &[u8; 7] {
