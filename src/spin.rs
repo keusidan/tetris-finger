@@ -281,20 +281,91 @@ impl Search<'_> {
 
 struct Cover<'s> {
     s: &'s Search<'s>,
-    /// Rows cleared before the T: only those may lie inside a split piece.
-    extra: u16,
-    /// Cells of the cleared rows: the pieces filling them are never split.
-    line_cells: Grid,
-    blocked: Grid,
     required: Grid,
     avail: PieceCounter,
-    /// Cells of the cleared rows outside the fill range (0 when there are none) and of the
-    /// cleared rows inside it: a piece touching the former must also touch the latter.
-    outside: Grid,
-    inside: Grid,
+    /// For each required cell, the pieces that may cover it here (in `Search::by_cell` order):
+    /// `cands[start[c]..start[c + 1]]`. They already pass every test that does not depend on
+    /// the pieces chosen so far.
+    cands: Vec<Cand>,
+    start: Vec<u32>,
 }
 
-impl Cover<'_> {
+#[derive(Clone, Copy)]
+struct Cand {
+    mask: Grid,
+    piece: Piece,
+    id: u32,
+}
+
+impl<'s> Cover<'s> {
+    /// `extra`: rows cleared before the T, the only ones that may lie inside a split piece.
+    /// `line_cells`: cells of the cleared rows, whose pieces are never split.
+    /// `outside` and `inside`: cells of the cleared rows outside the fill range (0 when there
+    /// are none) and inside it; a piece touching the former must also touch the latter.
+    #[allow(clippy::too_many_arguments)]
+    fn new(s: &'s Search<'s>, extra: u16, line_cells: Grid, blocked: Grid, required: Grid, avail: PieceCounter, outside: Grid, inside: Grid) -> Cover<'s> {
+        let mut cands = Vec::new();
+        let mut start = vec![0u32; Grid::BITS as usize + 1];
+        for c in 0..Grid::BITS as usize {
+            if required >> c & 1 != 0 {
+                for &i in &s.by_cell[c] {
+                    let m = s.masks[i as usize];
+                    let placed = &s.pieces[i as usize];
+                    if m & blocked != 0 || (m & outside != 0 && m & inside == 0) || !avail.contains(PieceCounter::EMPTY.add(placed.piece)) {
+                        continue;
+                    }
+                    let need = placed.need();
+                    if need & !extra != 0 || (need != 0 && m & line_cells != 0) {
+                        continue;
+                    }
+                    cands.push(Cand { mask: m, piece: placed.piece, id: i });
+                }
+            }
+            start[c + 1] = cands.len() as u32;
+        }
+        Cover { s, required, avail, cands, start }
+    }
+
+    fn cands(&self, cell: usize) -> &[Cand] {
+        &self.cands[self.start[cell] as usize..self.start[cell + 1] as usize]
+    }
+
+    /// `c` can be added after the pieces that fill `used` and make up `counter`.
+    #[inline(always)]
+    fn fits(&self, c: &Cand, used: Grid, counter: PieceCounter) -> bool {
+        c.mask & used == 0 && self.avail.contains(counter.add(c.piece))
+    }
+
+    /// The uncovered cell with the fewest pieces that fit now (the lowest one on a tie), or
+    /// `None` when some cell has none. Both tests in `fits` only get stricter as pieces are
+    /// added (`used` grows, the counter rises), so a cell with no fitting piece now stays
+    /// uncoverable below this node, and branching on any one uncovered cell still reaches
+    /// every cover: the cut drops nothing.
+    fn branch_cell(&self, uncovered: Grid, used: Grid, counter: PieceCounter) -> Option<usize> {
+        let mut best = (usize::MAX, 0);
+        let mut b = uncovered;
+        while b != 0 {
+            let cell = b.trailing_zeros() as usize;
+            b &= b - 1;
+            let mut n = 0;
+            for c in self.cands(cell) {
+                if self.fits(c, used, counter) {
+                    n += 1;
+                    if n >= best.0 {
+                        break;
+                    }
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+            if n < best.0 {
+                best = (n, cell);
+            }
+        }
+        Some(best.1)
+    }
+
     fn run(&self, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, emit: &mut impl FnMut(&[u32])) {
         if !self.s.step() {
             return;
@@ -308,21 +379,15 @@ impl Cover<'_> {
         if uncovered.count_ones() > 4 * left {
             return;
         }
-        for &i in &self.s.by_cell[uncovered.trailing_zeros() as usize] {
-            let m = self.s.masks[i as usize];
-            if m & (used | self.blocked) != 0
-                || (m & self.outside != 0 && m & self.inside == 0)
-                || self.s.pieces[i as usize].need() & !self.extra != 0
-                || (self.s.pieces[i as usize].need() != 0 && m & self.line_cells != 0)
-            {
+        let Some(cell) = self.branch_cell(uncovered, used, counter) else {
+            return;
+        };
+        for c in self.cands(cell) {
+            if !self.fits(c, used, counter) {
                 continue;
             }
-            let next = counter.add(self.s.pieces[i as usize].piece);
-            if !self.avail.contains(next) {
-                continue;
-            }
-            chosen.push(i);
-            self.run(used | m, next, chosen, emit);
+            chosen.push(c.id);
+            self.run(used | c.mask, counter.add(c.piece), chosen, emit);
             chosen.pop();
         }
     }
@@ -559,16 +624,16 @@ fn search_rows(
             continue;
         }
         let corners = (0..open.len()).filter(|&i| choice & (1 << i) != 0).fold(0, |m, i| m | open[i]);
-        let cover = Cover {
+        let cover = Cover::new(
             s,
             extra,
-            line_cells: row_cells,
-            blocked: field | t_mask,
-            required: base_required | corners,
+            row_cells,
+            field | t_mask,
+            base_required | corners,
             avail,
-            outside: row_mask(full & !fill_rows, height),
-            inside: row_mask(full & fill_rows, height),
-        };
+            row_mask(full & !fill_rows, height),
+            row_mask(full & fill_rows, height),
+        );
         if s.stopped() {
             return;
         }
@@ -1112,6 +1177,73 @@ mod tests {
         };
         let solutions = run(&req).unwrap();
         assert_eq!(solutions.iter().filter(|s| s.mark == Mark::Spin).count(), 201);
+    }
+
+    /// Every exact cover of `required`, found by always branching on the lowest uncovered cell
+    /// and testing each piece in full there (blocked cells, used cells, pieces left).
+    #[allow(clippy::too_many_arguments)]
+    fn covers_lowest_first(s: &Search, required: Grid, blocked: Grid, avail: PieceCounter, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+        let uncovered = required & !used;
+        if uncovered == 0 {
+            let mut set = chosen.clone();
+            set.sort_unstable();
+            out.push(set);
+            return;
+        }
+        for &i in &s.by_cell[uncovered.trailing_zeros() as usize] {
+            let m = s.masks[i as usize];
+            let placed = &s.pieces[i as usize];
+            let next = counter.add(placed.piece);
+            if m & (used | blocked) == 0 && placed.need() == 0 && avail.contains(next) {
+                chosen.push(i);
+                covers_lowest_first(s, required, blocked, avail, used | m, next, chosen, out);
+                chosen.pop();
+            }
+        }
+    }
+
+    /// Branching on the cell with the fewest fitting pieces, and stopping where some cell has
+    /// none, finds the same covers as the plain lowest-cell search.
+    #[test]
+    fn cover_search_finds_every_cover() {
+        let movement = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let left2 = (0..4).fold(0, |g, y| g | bit(0, y) | bit(1, y));
+        for (field, height, rows, pieces) in [
+            (docs_field(), 6, 0b1111u16, "TIJLOSZ"),
+            (docs_field(), 6, 0b11, "IJLOSZ"),
+            (0, 4, 0b11, "IJLOSZ"),
+            (left2, 4, 0b111, "IJLOSZT"),
+            (left2, 4, 0b1111, "IIJJLLOOSSZZ"),
+        ] {
+            let avail = pieces.chars().fold(PieceCounter::EMPTY, |c, ch| c.add(Piece::from_char(ch).unwrap()));
+            let req = SpinRequest {
+                field,
+                height,
+                fill_bottom: 0,
+                fill_top: height,
+                required_lines: 1,
+                pieces: avail,
+                search_roof: false,
+                max_roof: None,
+                movement: &movement,
+            };
+            let tables = Tables::new(field, height, false);
+            let (search, ..) = prepare(&req, &tables, u64::MAX, false);
+            let required = row_mask(rows, height) & !field;
+            let mut want = Vec::new();
+            covers_lowest_first(&search, required, field, avail, 0, PieceCounter::EMPTY, &mut Vec::new(), &mut want);
+            let cover = Cover::new(&search, 0, 0, field, required, avail, 0, 0);
+            let mut got = Vec::new();
+            cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen| {
+                let mut set = chosen.to_vec();
+                set.sort_unstable();
+                got.push(set);
+            });
+            want.sort_unstable();
+            got.sort_unstable();
+            assert!(!want.is_empty());
+            assert_eq!(got, want, "rows {rows:b}, pieces {pieces}");
+        }
     }
 
     fn docs_field() -> Grid {
