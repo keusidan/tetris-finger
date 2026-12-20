@@ -193,6 +193,9 @@ impl Packer {
         }
         // Piece types already checked against the counters at this node, and those allowed.
         let (mut checked, mut allowed) = (0u8, 0u8);
+        // For each piece type placed here, the types the counters still allow after it
+        // (`u8::MAX` until needed; bit 7 is never a piece, so the value is never a real mask).
+        let mut after = [u8::MAX; 7];
         for &index in &self.by_min_cell[empty.trailing_zeros() as usize] {
             let p = &self.pieces[index as usize];
             if p.mask & filled != 0 {
@@ -216,7 +219,13 @@ impl Packer {
                     continue;
                 }
             }
-            if !self.neighbours_coverable(filled | p.mask, p.mask) {
+            let types = &mut after[p.piece.index()];
+            if !self.neighbours_coverable(filled | p.mask, p.mask, || {
+                if *types == u8::MAX {
+                    *types = Piece::ALL.iter().filter(|&&t| counters.allows(next_counter.add(t))).fold(0, |m, t| m | 1 << t.index());
+                }
+                *types
+            }) {
                 if p.need != 0 {
                     separated.pop();
                 }
@@ -235,18 +244,28 @@ impl Packer {
         true
     }
 
-    /// Every empty cell next to the piece just placed can still be covered by some piece
-    /// (ignoring piece counts and line-clear order, so a failure is certain).
+    /// Every empty cell next to the piece just placed can still be covered by some piece of a
+    /// type the counters still allow (`types`, a bit per piece index, asked for only when an
+    /// empty neighbour exists). Line-clear order is ignored, so a failure is certain; the
+    /// allowed multisets are closed under taking fewer pieces, so a type that does not fit
+    /// now cannot fit later either.
     #[inline]
-    fn neighbours_coverable(&self, filled: Grid, placed: Grid) -> bool {
+    fn neighbours_coverable(&self, filled: Grid, placed: Grid, types: impl FnOnce() -> u8) -> bool {
         const NOT_LEFT: Grid = !column_mask(0);
         const NOT_RIGHT: Grid = !column_mask(WIDTH - 1);
         let around = ((placed & NOT_RIGHT) << 1) | ((placed & NOT_LEFT) >> 1) | (placed << WIDTH) | (placed >> WIDTH);
         let mut cells = around & self.area & !filled;
+        if cells == 0 {
+            return true;
+        }
+        let types = types();
         while cells != 0 {
             let c = cells.trailing_zeros() as usize;
             cells &= cells - 1;
-            if !self.by_cell[c].iter().any(|&i| self.pieces[i as usize].mask & filled == 0) {
+            if !self.by_cell[c].iter().any(|&i| {
+                let p = &self.pieces[i as usize];
+                p.mask & filled == 0 && types >> p.piece.index() & 1 != 0
+            }) {
                 return false;
             }
         }
@@ -406,6 +425,28 @@ mod tests {
             packer.search(&task, &one, &mut |_| n += 1);
         }
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn neighbours_need_a_piece_type_still_allowed() {
+        // Two empty columns 4 deep: a vertical I in the second leaves a well only an I fills.
+        let f = FieldDef::from_rows(&["__XXXXXXXX"; 4], 4).unwrap();
+        let packer = Packer::new(&f);
+        let second = packer.pieces.iter().find(|p| p.piece == Piece::I && p.mask & bit(1, 0) != 0).unwrap().mask;
+        let filled = packer.field | second;
+        assert!(packer.neighbours_coverable(filled, second, || 1 << Piece::I.index()));
+        assert!(!packer.neighbours_coverable(filled, second, || 0x7f & !(1 << Piece::I.index())));
+        // The search agrees: two I pieces give one cover, a single I none.
+        let count = |max: PieceCounter| {
+            let counters = CounterFilter::new(vec![max]);
+            let mut n = 0;
+            for task in packer.split(&counters, 1) {
+                packer.search(&task, &counters, &mut |_| n += 1);
+            }
+            n
+        };
+        assert_eq!(count(PieceCounter::EMPTY.add(Piece::I).add(Piece::I)), 1);
+        assert_eq!(count(PieceCounter::EMPTY.add(Piece::I).add(Piece::T)), 0);
     }
 
     #[test]
