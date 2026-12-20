@@ -1175,7 +1175,7 @@ fn search_roof(
     // Placements avoiding the blocked cells, as a bit set (same order as `s.pieces`).
     let words = s.occ_words;
     let mut free = vec![!0u64; words];
-    if s.pieces.len() % 64 != 0 {
+    if !s.pieces.len().is_multiple_of(64) {
         free[words - 1] = (1u64 << (s.pieces.len() % 64)) - 1;
     }
     let mut blocked = (filled | t_mask | forbidden) & area_mask(height);
