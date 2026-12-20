@@ -166,6 +166,218 @@ impl SpinSolution {
     }
 }
 
+/// The fields of a [`SpinSolution`] other than its piece lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpinHead {
+    pub mark: Mark,
+    pub t: Placement,
+    pub kind: TSpin,
+    pub name: TSpinName,
+    pub lines: u32,
+    pub holes: u32,
+    pub cleared: u16,
+    /// Fill and roof pieces (the T not counted).
+    pub others: usize,
+}
+
+impl SpinHead {
+    pub fn piece_count(&self) -> usize {
+        1 + self.others
+    }
+}
+
+/// A list of [`SpinSolution`]s stored compactly: every piece is a 2-byte index into a table
+/// of the distinct placements, and each solution keeps its pieces (fill, roof, then the build
+/// order) in one shared array. [`SpinSolutions::get`] rebuilds a full [`SpinSolution`].
+#[derive(Clone, Debug, Default)]
+pub struct SpinSolutions {
+    dict: Vec<Placed>,
+    arena: Vec<u16>,
+    recs: Vec<SpinRec>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpinRec {
+    /// Pieces at `arena[start..]`: `fill`, then `roof`, then the `order` pieces (the build order,
+    /// none when unbuildable).
+    start: u32,
+    fill: u8,
+    roof: u8,
+    order: u8,
+    mark: Mark,
+    t: Placement,
+    kind: TSpin,
+    name: TSpinName,
+    lines: u8,
+    holes: u16,
+    cleared: u16,
+}
+
+/// Solutions of one part of the search, with their own placement table (merged later).
+#[derive(Default)]
+struct SpinChunk {
+    dict: Vec<Placed>,
+    index: rustc_hash::FxHashMap<Placed, u16>,
+    arena: Vec<u16>,
+    recs: Vec<SpinRec>,
+}
+
+impl SpinChunk {
+    fn push(&mut self, s: &SpinSolution) {
+        let start = self.arena.len() as u32;
+        for p in s.fill.iter().chain(&s.roof).chain(&s.order) {
+            let i = match self.index.get(p) {
+                Some(&i) => i,
+                None => {
+                    let i = u16::try_from(self.dict.len()).expect("more than 65,536 distinct placements");
+                    self.dict.push(*p);
+                    self.index.insert(*p, i);
+                    i
+                }
+            };
+            self.arena.push(i);
+        }
+        // At most MAX_HEIGHT * WIDTH / 4 = 30 pieces fit, lines are at most 4 and holes at most
+        // the area, so the narrow fields always hold them.
+        self.recs.push(SpinRec {
+            start,
+            fill: s.fill.len() as u8,
+            roof: s.roof.len() as u8,
+            order: s.order.len() as u8,
+            mark: s.mark,
+            t: s.t,
+            kind: s.kind,
+            name: s.name,
+            lines: s.lines as u8,
+            holes: s.holes as u16,
+            cleared: s.cleared,
+        });
+    }
+}
+
+impl SpinSolutions {
+    /// Joins chunks into one list (in chunk order), sharing one placement table.
+    fn merge(chunks: Vec<SpinChunk>) -> SpinSolutions {
+        let mut out = SpinSolutions {
+            dict: Vec::new(),
+            arena: Vec::with_capacity(chunks.iter().map(|c| c.arena.len()).sum()),
+            recs: Vec::with_capacity(chunks.iter().map(|c| c.recs.len()).sum()),
+        };
+        let mut index: rustc_hash::FxHashMap<Placed, u16> = rustc_hash::FxHashMap::default();
+        for chunk in chunks {
+            let remap: Vec<u16> = chunk
+                .dict
+                .iter()
+                .map(|p| {
+                    *index.entry(*p).or_insert_with(|| {
+                        out.dict.push(*p);
+                        u16::try_from(out.dict.len() - 1).expect("more than 65,536 distinct placements")
+                    })
+                })
+                .collect();
+            let base = out.arena.len() as u32;
+            out.arena.extend(chunk.arena.iter().map(|&i| remap[i as usize]));
+            out.recs.extend(chunk.recs.iter().map(|r| SpinRec { start: base + r.start, ..*r }));
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recs.is_empty()
+    }
+
+    fn pieces(&self, r: &SpinRec, from: usize, n: usize) -> impl Iterator<Item = Placed> + '_ {
+        let start = r.start as usize + from;
+        self.arena[start..start + n].iter().map(|&i| self.dict[i as usize])
+    }
+
+    fn fill_of(&self, r: &SpinRec) -> impl Iterator<Item = Placed> + '_ {
+        self.pieces(r, 0, r.fill as usize)
+    }
+
+    fn roof_of(&self, r: &SpinRec) -> impl Iterator<Item = Placed> + '_ {
+        self.pieces(r, r.fill as usize, r.roof as usize)
+    }
+
+    /// The scalar fields of solution `i`, without rebuilding its piece lists.
+    pub fn head(&self, i: usize) -> SpinHead {
+        let r = &self.recs[i];
+        SpinHead {
+            mark: r.mark,
+            t: r.t,
+            kind: r.kind,
+            name: r.name,
+            lines: r.lines as u32,
+            holes: r.holes as u32,
+            cleared: r.cleared,
+            others: r.fill as usize + r.roof as usize,
+        }
+    }
+
+    /// Solution `i` in full.
+    pub fn get(&self, i: usize) -> SpinSolution {
+        let r = &self.recs[i];
+        let n = r.fill as usize + r.roof as usize;
+        SpinSolution {
+            mark: r.mark,
+            t: r.t,
+            fill: self.fill_of(r).collect(),
+            roof: self.roof_of(r).collect(),
+            order: self.pieces(r, n, r.order as usize).collect(),
+            kind: r.kind,
+            name: r.name,
+            lines: r.lines as u32,
+            holes: r.holes as u32,
+            cleared: r.cleared,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = SpinSolution> + '_ {
+        (0..self.len()).map(|i| self.get(i))
+    }
+
+    /// Stable sort by (mark, lines (most first), pieces, T, fill, roof).
+    fn sort(&mut self) {
+        let key = |r: &SpinRec| (r.mark, std::cmp::Reverse(r.lines), r.fill as usize + r.roof as usize, r.t);
+        let mut order: Vec<u32> = (0..self.recs.len() as u32).collect();
+        order.sort_by(|&a, &b| {
+            let (ra, rb) = (&self.recs[a as usize], &self.recs[b as usize]);
+            key(ra)
+                .cmp(&key(rb))
+                .then_with(|| self.fill_of(ra).cmp(self.fill_of(rb)))
+                .then_with(|| self.roof_of(ra).cmp(self.roof_of(rb)))
+        });
+        self.recs = order.iter().map(|&i| self.recs[i as usize]).collect();
+    }
+}
+
+impl IntoIterator for SpinSolutions {
+    type Item = SpinSolution;
+    type IntoIter = SpinSolutionsIntoIter;
+    fn into_iter(self) -> SpinSolutionsIntoIter {
+        SpinSolutionsIntoIter { list: self, next: 0 }
+    }
+}
+
+pub struct SpinSolutionsIntoIter {
+    list: SpinSolutions,
+    next: usize,
+}
+
+impl Iterator for SpinSolutionsIntoIter {
+    type Item = SpinSolution;
+    fn next(&mut self) -> Option<SpinSolution> {
+        (self.next < self.list.len()).then(|| {
+            self.next += 1;
+            self.list.get(self.next - 1)
+        })
+    }
+}
+
 fn mask_of<P: CellsOf>(p: &P) -> Grid {
     p.cells_of().iter().fold(0, |m, &(x, y)| m | bit(x as usize, y as usize))
 }
@@ -493,19 +705,23 @@ fn prepare<'a>(req: &'a SpinRequest<'a>, tables: &'a Tables, budget: u64, first:
     (search, ts, fill_rows, avail)
 }
 
-pub fn run(req: &SpinRequest) -> Result<Vec<SpinSolution>, String> {
+pub fn run(req: &SpinRequest) -> Result<SpinSolutions, String> {
     check(req)?;
     let tables = Tables::new(req.field, req.height, req.pieces.get(Piece::T) >= 2);
     let (search, ts, fill_rows, avail) = prepare(req, &tables, u64::MAX, false);
-    let mut solutions: Vec<SpinSolution> = ts
+    // Each T's solutions are packed as soon as they are found, so the full lists never pile up.
+    let chunks: Vec<SpinChunk> = ts
         .par_iter()
-        .map_init(Builder::new, |builder, t| search_t(&search, builder, t, fill_rows, avail))
-        .flatten()
+        .map_init(Builder::new, |builder, t| {
+            let mut chunk = SpinChunk::default();
+            for s in search_t(&search, builder, t, fill_rows, avail) {
+                chunk.push(&s);
+            }
+            chunk
+        })
         .collect();
-    solutions.sort_by(|a, b| {
-        (a.mark, std::cmp::Reverse(a.lines), a.piece_count(), a.t, &a.fill, &a.roof)
-            .cmp(&(b.mark, std::cmp::Reverse(b.lines), b.piece_count(), b.t, &b.fill, &b.roof))
-    });
+    let mut solutions = SpinSolutions::merge(chunks);
+    solutions.sort();
     Ok(solutions)
 }
 

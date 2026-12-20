@@ -150,19 +150,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out(format!("  -> time = {} ms", start.elapsed().as_millis()));
     log.out("");
     let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(label).collect::<Vec<_>>().join(" ");
-    let mut solutions: Vec<&SpinSolution> = all.iter().filter(|s| keep(s.mark)).collect();
+    // Indices into `all`; a solution is rebuilt in full only where its pieces are needed.
+    let mut solutions: Vec<usize> = (0..all.len()).filter(|&i| keep(all.head(i).mark)).collect();
     // `default`: mark, lines (most first), pieces; `priority`: solution-finder's priority (not mini,
     // fewer holes, lower T, fewer lines cleared besides the T's, fewer pieces); `sorted`: by piece names.
     match order.as_str() {
         "default" => {}
-        "priority" => solutions.sort_by_key(|s| {
+        "priority" => solutions.sort_by_key(|&i| {
+            let s = all.head(i);
             (s.kind == TSpin::Mini) as u32 * 20 * 24 * 24 * 500
                 + s.holes * 20 * 24 * 24
                 + (s.cleared.count_ones() - s.lines) * 20 * 24
                 + s.t.y as u32 * 20
                 + s.piece_count() as u32
         }),
-        _ => solutions.sort_by_cached_key(|s| pieces_label(s)),
+        _ => solutions.sort_by_cached_key(|&i| pieces_label(&all.get(i))),
     }
     let found = solutions.len();
     if let Some(limit) = max_solutions {
@@ -236,7 +238,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
         let mut w = open_output(&out)?;
         w.write_all("テト譜,有効マーク,使用ミノ,使用ミノ数,T-Spinライン数,MINI,名前,トータルクリアライン数,hole,t-rotate,t-x,t-y,t-deleted-linekey\n".as_bytes()).map_err(fail)?;
-        for s in &solutions {
+        for &i in &solutions {
+            let s = &all.get(i);
             let rotate = match s.t.rotation {
                 tetris_finger::piece::Rotation::Spawn => "0",
                 tetris_finger::piece::Rotation::Right => "R",
@@ -278,7 +281,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
         let mut w = open_output(&out)?;
         w.write_all(b"fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n").map_err(fail)?;
-        for s in &solutions {
+        for &i in &solutions {
+            let s = &all.get(i);
             let used: String = std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(|p| p.piece.name()).collect();
             writeln!(
                 w,
@@ -327,22 +331,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
             };
             (s.lines * 10 + form, kind, named, s.lines)
         };
-        let mut groups: Vec<((u32, u32, u32, u32), String, Vec<&SpinSolution>)> = Vec::new();
-        for s in &solutions {
+        let mut groups: Vec<((u32, u32, u32, u32), String, Vec<usize>)> = Vec::new();
+        for &i in &solutions {
+            let s = &all.get(i);
             let key = section(s);
             match groups.iter_mut().find(|(k, _, _)| *k == key) {
-                Some((_, _, v)) => v.push(s),
+                Some((_, _, v)) => v.push(i),
                 None => {
                     let title = if search_roof { format!("{} [{}]", kind_name(s), name(s)) } else { kind_name(s).to_owned() };
-                    groups.push((key, title, vec![s]));
+                    groups.push((key, title, vec![i]));
                 }
             }
         }
         groups.sort_by_key(|g| std::cmp::Reverse(g.0));
-        let groups: Vec<(String, Vec<&SpinSolution>)> = groups.into_iter().map(|(_, t, v)| (t, v)).collect();
+        let groups: Vec<(String, Vec<usize>)> = groups.into_iter().map(|(_, t, v)| (t, v)).collect();
         for (key, group) in &groups {
             html.push_str(&format!("<section><h2>{key} ({})</h2><ul>\n", group.len()));
-            for s in group {
+            for &i in group {
+                let s = &all.get(i);
                 html.push_str(&format!(
                     "<li>[{}] <a href=\"{}\" target=\"_blank\">{}</a> [clear={}, hole={}, piece={}]</li>\n",
                     s.mark.symbol(),
