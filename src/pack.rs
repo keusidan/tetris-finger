@@ -191,25 +191,15 @@ impl Packer {
         if !parity_feasible(empty, counter, counters) {
             return true;
         }
-        // Piece types already checked against the counters at this node, and those allowed.
-        let (mut checked, mut allowed) = (0u8, 0u8);
-        // For each piece type placed here, the types the counters still allow after it
-        // (`u8::MAX` until needed; bit 7 is never a piece, so the value is never a real mask).
-        let mut after = [u8::MAX; 7];
-        for &index in &self.by_min_cell[empty.trailing_zeros() as usize] {
+        // Piece types the counters still allow one more of.
+        let types = Piece::ALL.iter().filter(|&&t| counters.allows(counter.add(t))).fold(0u8, |m, t| m | 1 << t.index());
+        let Some(cell) = self.fewest_fits(filled, types) else {
+            return true;
+        };
+        // Every cover has exactly one piece on `cell`, so branching on it reaches each cover once.
+        for &index in &self.by_cell[cell] {
             let p = &self.pieces[index as usize];
-            if p.mask & filled != 0 {
-                continue;
-            }
-            let next_counter = counter.add(p.piece);
-            let bit = 1u8 << p.piece.index();
-            if checked & bit == 0 {
-                checked |= bit;
-                if counters.allows(next_counter) {
-                    allowed |= bit;
-                }
-            }
-            if allowed & bit == 0 {
+            if !fits(p, filled, types) {
                 continue;
             }
             if p.need != 0 {
@@ -219,20 +209,8 @@ impl Packer {
                     continue;
                 }
             }
-            let types = &mut after[p.piece.index()];
-            if !self.neighbours_coverable(filled | p.mask, p.mask, || {
-                if *types == u8::MAX {
-                    *types = Piece::ALL.iter().filter(|&&t| counters.allows(next_counter.add(t))).fold(0, |m, t| m | 1 << t.index());
-                }
-                *types
-            }) {
-                if p.need != 0 {
-                    separated.pop();
-                }
-                continue;
-            }
             chosen.push(index);
-            let go_on = self.search_rec(filled | p.mask, next_counter, counters, chosen, separated, on_cover);
+            let go_on = self.search_rec(filled | p.mask, counter.add(p.piece), counters, chosen, separated, on_cover);
             chosen.pop();
             if p.need != 0 {
                 separated.pop();
@@ -244,32 +222,39 @@ impl Packer {
         true
     }
 
-    /// Every empty cell next to the piece just placed can still be covered by some piece of a
-    /// type the counters still allow (`types`, a bit per piece index, asked for only when an
-    /// empty neighbour exists). Line-clear order is ignored, so a failure is certain; the
-    /// allowed multisets are closed under taking fewer pieces, so a type that does not fit
-    /// now cannot fit later either.
-    #[inline]
-    fn neighbours_coverable(&self, filled: Grid, placed: Grid, types: impl FnOnce() -> u8) -> bool {
-        const NOT_LEFT: Grid = !column_mask(0);
-        const NOT_RIGHT: Grid = !column_mask(WIDTH - 1);
-        let around = ((placed & NOT_RIGHT) << 1) | ((placed & NOT_LEFT) >> 1) | (placed << WIDTH) | (placed >> WIDTH);
-        let mut cells = around & self.area & !filled;
-        if cells == 0 {
-            return true;
-        }
-        let types = types();
+    /// The empty cell with the fewest pieces that fit now (the lowest one on a tie), or `None`
+    /// when some empty cell has none. A piece fits when it avoids `filled` and its type is in
+    /// `types` (a bit per piece index). Both only get stricter as pieces are added: the allowed
+    /// multisets are closed under taking fewer pieces, so a type that does not fit now cannot
+    /// fit later. A cell with no fitting piece therefore stays uncoverable, and the cut drops
+    /// no cover. A cell that only one piece type fills (a one-wide well only an I fills, say)
+    /// is branched on first, so a missing piece type shows at once.
+    fn fewest_fits(&self, filled: Grid, types: u8) -> Option<usize> {
+        let mut best = (usize::MAX, 0);
+        let mut cells = self.area & !filled;
         while cells != 0 {
             let c = cells.trailing_zeros() as usize;
             cells &= cells - 1;
-            if !self.by_cell[c].iter().any(|&i| {
-                let p = &self.pieces[i as usize];
-                p.mask & filled == 0 && types >> p.piece.index() & 1 != 0
-            }) {
-                return false;
+            let mut n = 0;
+            for &i in &self.by_cell[c] {
+                if fits(&self.pieces[i as usize], filled, types) {
+                    n += 1;
+                    if n >= best.0 {
+                        break;
+                    }
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+            if n < best.0 {
+                best = (n, c);
+                if n == 1 {
+                    break;
+                }
             }
         }
-        true
+        Some(best.1)
     }
 
     /// Is there an order of line clears that lets every piece be placed?
@@ -317,15 +302,10 @@ impl Packer {
     }
 }
 
-/// Cells in column `x`.
-const fn column_mask(x: usize) -> Grid {
-    let mut mask: Grid = 0;
-    let mut y = 0;
-    while y < crate::field::MAX_HEIGHT {
-        mask |= 1 << (y * WIDTH + x);
-        y += 1;
-    }
-    mask
+/// `p` avoids `filled` and its type is in `types` (a bit per piece index).
+#[inline(always)]
+fn fits(p: &PackPiece, filled: Grid, types: u8) -> bool {
+    p.mask & filled == 0 && types >> p.piece.index() & 1 != 0
 }
 
 /// Cells in even columns.
@@ -428,14 +408,14 @@ mod tests {
     }
 
     #[test]
-    fn neighbours_need_a_piece_type_still_allowed() {
+    fn cells_need_a_piece_type_still_allowed() {
         // Two empty columns 4 deep: a vertical I in the second leaves a well only an I fills.
         let f = FieldDef::from_rows(&["__XXXXXXXX"; 4], 4).unwrap();
         let packer = Packer::new(&f);
         let second = packer.pieces.iter().find(|p| p.piece == Piece::I && p.mask & bit(1, 0) != 0).unwrap().mask;
         let filled = packer.field | second;
-        assert!(packer.neighbours_coverable(filled, second, || 1 << Piece::I.index()));
-        assert!(!packer.neighbours_coverable(filled, second, || 0x7f & !(1 << Piece::I.index())));
+        assert_eq!(packer.fewest_fits(filled, 1 << Piece::I.index()), Some(0));
+        assert_eq!(packer.fewest_fits(filled, 0x7f & !(1 << Piece::I.index())), None);
         // The search agrees: two I pieces give one cover, a single I none.
         let count = |max: PieceCounter| {
             let counters = CounterFilter::new(vec![max]);
