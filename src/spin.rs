@@ -619,6 +619,19 @@ fn search_rows(
     if need > open.len() {
         return;
     }
+    // Cells that every last rotation of the T into its slot needs empty, in the frame without
+    // the extra rows (`None`: no rotation can end there). The T's cleared rows stay full there.
+    let t_now = visible(t, height, extra);
+    let entry = {
+        let t_cells = t_now.cells();
+        let below = |r: usize| (extra & ((1u16 << r) - 1)).count_ones() as usize;
+        let vis_rows = (0..height).filter(|&r| rows & (1 << r) != 0).fold(0u32, |m, r| m | 1 << (r - below(r)));
+        s.req.movement.tspin_needs_empty(&t_now, |x, y| {
+            !(0..WIDTH as i32).contains(&x)
+                || y < 0
+                || ((0..32).contains(&y) && vis_rows & (1 << y) != 0 && !t_cells.contains(&(x as i8, y as i8)))
+        })
+    };
     for choice in 0u32..(1 << open.len()) {
         if choice.count_ones() as usize != need {
             continue;
@@ -663,6 +676,14 @@ fn search_rows(
                 if corners >= 3 {
                     return;
                 }
+            }
+            // Scaffold and roof pieces only add blocks, so a fill set that already shuts the T
+            // out can never give a T-spin. `classify` would still list it as unbuildable when
+            // the T floats, so only sets whose T is on the ground are skipped.
+            let grid = set.iter().fold(field, |g, &i| g | s.masks[i as usize]);
+            let cols = Columns::from_grid(grid, height, extra);
+            if Movement::on_ground(&cols, &t_now) && entry.as_ref().is_none_or(|cells| cells.iter().any(|&(x, y)| cols.is_filled(x, y))) {
+                return;
             }
             classify(s, builder, t, rows, extra, &set, avail, out);
         });
