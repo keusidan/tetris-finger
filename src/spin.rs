@@ -219,6 +219,8 @@ struct Tables {
     pieces: Vec<Placed>,
     masks: Vec<Grid>,
     by_cell: Vec<Vec<u32>>,
+    /// `by_cell` split by piece type: `[cell * 7 + piece index]`.
+    by_cell_piece: Vec<Vec<u32>>,
     /// Every T position avoiding the field.
     ts: Vec<Placement>,
     field: Grid,
@@ -238,7 +240,13 @@ impl Tables {
             }
         }
         let ts = all_placements(height, field, |p| p == Piece::T, false).into_iter().map(|p| p.base).collect();
-        Tables { pieces, masks, by_cell, ts, field }
+        let mut by_cell_piece = vec![Vec::new(); height * WIDTH * 7];
+        for (c, list) in by_cell.iter().enumerate() {
+            for &i in list {
+                by_cell_piece[c * 7 + pieces[i as usize].piece.index()].push(i);
+            }
+        }
+        Tables { pieces, masks, by_cell, by_cell_piece, ts, field }
     }
 }
 
@@ -247,6 +255,7 @@ struct Search<'a> {
     pieces: &'a [Placed],
     masks: &'a [Grid],
     by_cell: &'a [Vec<u32>],
+    by_cell_piece: &'a [Vec<u32>],
     field_def: FieldDef,
     any_order: crate::pattern::Sequences,
     /// Search steps left (see [`run_first`]); `u64::MAX` for a full search.
@@ -421,6 +430,7 @@ fn prepare<'a>(req: &'a SpinRequest<'a>, tables: &'a Tables, budget: u64, first:
         pieces: &tables.pieces,
         masks: &tables.masks,
         by_cell: &tables.by_cell,
+        by_cell_piece: &tables.by_cell_piece,
         field_def: FieldDef { height: req.height, grid: field },
         any_order: crate::pattern::Sequences::new(vec![any], total.max(1)),
         budget: AtomicU64::new(budget),
@@ -695,7 +705,7 @@ fn search_rows(
             if (on_floor || grid & ground != 0) && sources.iter().all(|&m| m & grid != 0) {
                 return;
             }
-            classify(s, builder, t, rows, extra, &set, avail, out);
+            classify(s, builder, t, rows, extra, &set, avail, &sources, out);
         });
     }
 }
@@ -714,12 +724,14 @@ fn incidental(s: &Search, t: &Placement, cleared: u16, fill_rows: u16, set: &[u3
 
 /// Check one fill set: add scaffolds if pieces float, then roofs if the T cannot spin in.
 #[allow(clippy::too_many_arguments)]
-fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, out: &mut Vec<SpinSolution>) {
+///
+/// `sources`: grid cells of each kick source that can end the T in its slot (see `search_rows`).
+fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, sources: &[Grid], out: &mut Vec<SpinSolution>) {
     if !s.step() {
         return;
     }
     let mut found = Vec::new();
-    classify_inner(s, builder, t, rows, extra, set, avail, &mut found);
+    classify_inner(s, builder, t, rows, extra, set, avail, sources, &mut found);
     // solution-finder applies the necessity filter only together with the roof search.
     let before = out.len();
     out.extend(found.into_iter().filter(|sol| !s.req.search_roof || all_necessary(s, sol, rows)));
@@ -757,7 +769,7 @@ fn all_necessary(s: &Search, sol: &SpinSolution, rows: u16) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, out: &mut Vec<SpinSolution>) {
+fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: u16, set: &[u32], avail: PieceCounter, sources: &[Grid], out: &mut Vec<SpinSolution>) {
     let req = s.req;
     let height = req.height;
     let field = s.field_def.grid;
@@ -796,19 +808,13 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         }
     }
 
-    // Scaffolds: extra pieces under floating pieces (fewest first).
-    // A supported set that cannot be stacked is still listed (as unbuildable) when its T spins in.
-    let mut base_broken = false;
+    // Scaffolds: extra pieces under floating pieces (fewest first). Each variant is
+    // (scaffold, the pieces to stack in the order the build check takes them).
+    // A set that cannot be stacked is still listed (as unbuildable) when its T spins in.
     let variants: Vec<(Vec<Placed>, Vec<Placed>)> = if all_supported(field, &fill, t, height) {
-        match build_order(s, builder, &fill) {
-            Some(order) => vec![(Vec::new(), order)],
-            None => {
-                base_broken = true;
-                vec![(Vec::new(), Vec::new())]
-            }
-        }
+        vec![(Vec::new(), fill.clone())]
     } else {
-        let found = search_scaffold(s, builder, t, rows, extra, &fill, remaining);
+        let found = search_scaffold(s, t, rows, extra, &fill, remaining);
         if found.is_empty() {
             return; // solution-finder drops fill sets it cannot support
         }
@@ -829,8 +835,11 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
             cells.iter().flatten().filter(|&&b| all_grid & b == 0).fold(0, |m, &b| m | b)
         }
     };
-    for (scaffold, order) in variants {
-        let broken = base_broken || (order.is_empty() && !(fill.is_empty() && scaffold.is_empty()));
+    for (scaffold, stack) in variants {
+        // The build check runs only once a T-spin (with or without a roof) needs its answer:
+        // most variants never get that far.
+        let mut order: Option<Option<Vec<Placed>>> = None;
+        let mut order_of = |builder: &mut Builder| order.get_or_insert_with(|| build_order(s, builder, &stack)).clone();
         let mut left = remaining;
         for p in &scaffold {
             left = remove(left, p.piece);
@@ -839,8 +848,9 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         let cols = Columns::from_grid(base, height, extra);
         let t_now = visible(t, height, extra);
         let (kind, name) = t_spin(req.movement, &cols, &t_now, height);
-            if kind != TSpin::None {
-            out.push(make(if broken { Mark::Unbuildable } else { Mark::Spin }, &scaffold, Vec::new(), order, kind, name));
+        if kind != TSpin::None {
+            let order = order_of(builder);
+            out.push(make(if order.is_none() { Mark::Unbuildable } else { Mark::Spin }, &scaffold, Vec::new(), order.unwrap_or_default(), kind, name));
             continue;
         }
         if !Movement::on_ground(&cols, &t_now) {
@@ -859,12 +869,33 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         if req.search_roof && max_roof > 0 {
             let mut done: Vec<Placed> = fill.clone();
             done.extend_from_slice(&scaffold);
-            let roofs = search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, !broken);
-            if !roofs.is_empty() {
-                for (roof, order, kind, name) in roofs {
-                    out.push(make(if broken { Mark::Unbuildable } else { Mark::Spin }, &scaffold, roof, order, kind, name));
+            // The roofs found do not depend on whether they are checked for a build order (a
+            // T-spin ends the search either way), so the check runs on the roofs found. The
+            // first-solution search stops at the first roof kept, so it checks as it goes.
+            let (broken, roofs) = if s.first {
+                let broken = order_of(builder).is_none();
+                (broken, search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, sources, !broken))
+            } else {
+                let roofs = search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, sources, false);
+                if roofs.is_empty() {
+                    continue;
                 }
-                continue;
+                let broken = order_of(builder).is_none();
+                if broken {
+                    (broken, roofs)
+                } else {
+                    let roofs = roofs
+                        .into_iter()
+                        .filter_map(|(roof, _, kind, name)| {
+                            let all: Vec<Placed> = done.iter().chain(&roof).copied().collect();
+                            build_order(s, builder, &all).map(|order| (roof, order, kind, name))
+                        })
+                        .collect();
+                    (broken, roofs)
+                }
+            };
+            for (roof, order, kind, name) in roofs {
+                out.push(make(if broken { Mark::Unbuildable } else { Mark::Spin }, &scaffold, roof, order, kind, name));
             }
         }
         // A set whose T cannot spin in even with roofs is not a solution (solution-finder never lists it).
@@ -946,14 +977,6 @@ fn is_supported(blocks: Grid, p: &Placed, skip: u16) -> bool {
     })
 }
 
-/// Is the piece on the stack once the rows in `cleared` are gone?
-fn grounded(cols: &Columns, p: &Placed, cleared: u16) -> bool {
-    p.cells().iter().any(|&(x, y)| {
-        let cy = y as i32 - (cleared & ((1u16 << y) - 1)).count_ones() as i32;
-        cols.is_filled(x as i32, cy - 1)
-    })
-}
-
 fn t_spin(movement: &Movement, cols: &Columns, t: &Placement, height: usize) -> (TSpin, TSpinName) {
     let mut map = None;
     if !movement.reachable(cols, t, height, &mut map) {
@@ -975,16 +998,19 @@ fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placed]) -> Option<V
 /// Every set of extra pieces that holds up the floating pieces, found like solution-finder's
 /// scaffold stage: breadth first by piece count, each step putting a piece under a floating
 /// piece, skipping a set that equals a known solution or a known solution with one piece swapped.
-/// Each entry is `(scaffold, build order)`; the order is empty when the pieces cannot be stacked.
+/// Each entry is `(scaffold, fill and scaffold pieces in the order they were added)`.
 fn search_scaffold(
     s: &Search,
-    builder: &mut Builder,
     t: &Placement,
     rows: u16,
     extra: u16,
     fill: &[Placed],
     remaining: PieceCounter,
 ) -> Vec<(Vec<Placed>, Vec<Placed>)> {
+    // Every scaffold needs a piece.
+    if remaining.total() == 0 {
+        return Vec::new();
+    }
     let height = s.req.height;
     let field = s.field_def.grid;
     let t_mask = mask_of(t);
@@ -1014,12 +1040,17 @@ fn search_scaffold(
             let own = mask_of(&floating);
             let floating_rows = rows_of(own, height);
             let under = floating.cells().iter().filter(|c| c.1 > 0).fold(0, |g, &(x, y)| g | bit(x as usize, y as usize - 1)) & !own;
-            let mut visited: FxHashSet<Placed> = FxHashSet::default();
-            // Placements touching a cell under the floating piece, in table order.
+            // Placements of the pieces left touching a cell under the floating piece, in table
+            // order (each placement once).
             let mut candidates: Vec<u32> = Vec::new();
             let mut cells = under;
             while cells != 0 {
-                candidates.extend_from_slice(&s.by_cell[cells.trailing_zeros() as usize]);
+                let c = cells.trailing_zeros() as usize;
+                for piece in Piece::ALL {
+                    if left.get(piece) > 0 {
+                        candidates.extend_from_slice(&s.by_cell_piece[c * 7 + piece.index()]);
+                    }
+                }
                 cells &= cells - 1;
             }
             candidates.sort_unstable();
@@ -1031,7 +1062,7 @@ fn search_scaffold(
                     continue;
                 }
                 let p = s.pieces[i];
-                if left.get(p.piece) == 0 || p.need() & !extra != 0 || p.need() & floating_rows != 0 || !visited.insert(p) || full_rows(non_t | m, height) != extra || full_rows(non_t | m | t_mask, height) != rows | extra {
+                if p.need() & !extra != 0 || p.need() & floating_rows != 0 || full_rows(non_t | m, height) != extra || full_rows(non_t | m | t_mask, height) != rows | extra {
                     continue;
                 }
                 let mut keys = chain.clone();
@@ -1052,8 +1083,7 @@ fn search_scaffold(
                 all.extend_from_slice(&next);
                 if first_unsupported(field, &all, t, height).is_none() {
                     solutions.insert(keys.clone());
-                    let order = build_order(s, builder, &all).unwrap_or_default();
-                    found.push((keys, order));
+                    found.push((keys, all));
                 } else {
                     next_level.push(next);
                 }
@@ -1079,24 +1109,60 @@ fn search_roof(
     remaining: PieceCounter,
     max_roof: usize,
     forbidden: Grid,
+    sources: &[Grid],
     check_build: bool,
 ) -> Vec<Roofed> {
     let height = s.req.height;
     let t_mask = mask_of(t);
-    if !s.req.movement.tspin_possible_with_more_blocks(&Columns::from_grid(filled, height, extra), &visible(t, height, extra), height) {
+    if closed(sources, filled)
+        || !s.req.movement.tspin_possible_with_more_blocks(&Columns::from_grid(filled, height, extra), &visible(t, height, extra), height)
+    {
         return Vec::new();
     }
-    let candidates: Vec<Placed> =
-        all_placements(height, filled | t_mask | forbidden, |p| remaining.get(p) > 0, true).into_iter().filter(|p| p.need() & !extra == 0).collect();
+    // Rows left once the extra rows are gone, bottom up: a roof piece rests on the cell
+    // below one of its cells in that frame.
+    let kept: Vec<usize> = (0..height).filter(|&r| extra & (1 << r) == 0).collect();
+    let candidates: Vec<RoofPiece> = (0..s.pieces.len())
+        .filter_map(|i| {
+            let (p, m) = (s.pieces[i], s.masks[i]);
+            // A piece that closes every kick source can be in no roof.
+            if m & (filled | t_mask | forbidden) != 0 || remaining.get(p.piece) == 0 || p.need() & !extra != 0 || closed(sources, filled | m) {
+                return None;
+            }
+            let (mut support, mut on_floor) = (0, false);
+            for (x, y) in p.cells() {
+                let below = y as usize - (extra & ((1u16 << y) - 1)).count_ones() as usize;
+                match below.checked_sub(1) {
+                    None => on_floor = true,
+                    Some(v) => support |= bit(x as usize, kept[v]),
+                }
+            }
+            Some(RoofPiece { placed: p, mask: m, support, on_floor })
+        })
+        .collect();
 
     // Every inclusion-minimal roof: a set that works is not extended further (any
     // extra piece would be unnecessary).
     let mut found: Vec<Roofed> = Vec::new();
-    let mut seen: FxHashSet<Vec<Placed>> = FxHashSet::default();
-    let mut chosen: Vec<Placed> = Vec::new();
-    let ctx = RoofCtx { s, t, rows, extra, done, candidates: &candidates, k: max_roof, check_build };
+    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
+    let mut chosen: Vec<u32> = Vec::new();
+    let ctx = RoofCtx { s, t, rows, extra, done, candidates: &candidates, sources, k: max_roof, check_build };
     roof_dfs(&ctx, builder, filled, remaining, &mut chosen, &mut seen, &mut found);
     found
+}
+
+/// Every kick source that can end the T in its slot has a filled cell: no T-spin of any kind
+/// is possible, now or after more blocks (true when there are no sources).
+fn closed(sources: &[Grid], grid: Grid) -> bool {
+    sources.iter().all(|&m| m & grid != 0)
+}
+
+struct RoofPiece {
+    placed: Placed,
+    mask: Grid,
+    /// Cells it can rest on, and whether it rests on the floor.
+    support: Grid,
+    on_floor: bool,
 }
 
 struct RoofCtx<'a> {
@@ -1105,7 +1171,8 @@ struct RoofCtx<'a> {
     rows: u16,
     extra: u16,
     done: &'a [Placed],
-    candidates: &'a [Placed],
+    candidates: &'a [RoofPiece],
+    sources: &'a [Grid],
     k: usize,
     check_build: bool,
 }
@@ -1115,8 +1182,8 @@ fn roof_dfs(
     builder: &mut Builder,
     filled: Grid,
     remaining: PieceCounter,
-    chosen: &mut Vec<Placed>,
-    seen: &mut FxHashSet<Vec<Placed>>,
+    chosen: &mut Vec<u32>,
+    seen: &mut FxHashSet<Vec<u32>>,
     found: &mut Vec<Roofed>,
 ) {
     // The first-solution search needs only one roof.
@@ -1125,20 +1192,25 @@ fn roof_dfs(
     }
     let height = c.s.req.height;
     let t_mask = mask_of(c.t);
-    let cols = Columns::from_grid(filled, height, c.extra);
     if !chosen.is_empty() {
         let mut key = chosen.clone();
-        key.sort();
-        if !seen.insert(key.clone()) {
+        key.sort_unstable();
+        if !seen.insert(key) {
             return;
         }
         // Roof pieces only add blocks: when no T-spin is possible even with more blocks, neither
         // this set nor any larger one is a roof. ([`search_roof`] checks the empty set.)
+        if closed(c.sources, filled) {
+            return;
+        }
+        let cols = Columns::from_grid(filled, height, c.extra);
         if !c.s.req.movement.tspin_possible_with_more_blocks(&cols, &visible(c.t, height, c.extra), height) {
             return;
         }
         let (kind, name) = t_spin(c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);
         if kind != TSpin::None {
+            let mut key: Vec<Placed> = chosen.iter().map(|&i| c.candidates[i as usize].placed).collect();
+            key.sort();
             let all: Vec<Placed> = c.done.iter().chain(&key).copied().collect();
             if !c.check_build {
                 found.push((key, Vec::new(), kind, name));
@@ -1151,17 +1223,16 @@ fn roof_dfs(
     if chosen.len() >= c.k {
         return;
     }
-    for p in c.candidates {
-        let m = mask_of(p);
-        if m & (filled | t_mask) != 0 || remaining.get(p.piece) == 0 || !grounded(&cols, p, c.extra) {
+    for (i, p) in c.candidates.iter().enumerate() {
+        if p.mask & (filled | t_mask) != 0 || remaining.get(p.placed.piece) == 0 || !(p.on_floor || p.support & filled != 0) {
             continue;
         }
-        let next = filled | m;
+        let next = filled | p.mask;
         if full_rows(next, height) != c.extra || full_rows(next | t_mask, height) != c.rows | c.extra {
             continue;
         }
-        chosen.push(*p);
-        roof_dfs(c, builder, next, remove(remaining, p.piece), chosen, seen, found);
+        chosen.push(i as u32);
+        roof_dfs(c, builder, next, remove(remaining, p.placed.piece), chosen, seen, found);
         chosen.pop();
     }
 }
