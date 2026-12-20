@@ -267,6 +267,19 @@ pub fn write_output(path: &Path, text: &str) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("Failed to output file {}: {e}", path.display()))
 }
 
+/// A buffered writer to `path` (`-` = stdout), creating its directory like [`write_output`].
+/// For large outputs that are written line by line instead of built as one string.
+pub fn open_output(path: &Path) -> Result<Box<dyn std::io::Write>, String> {
+    if path.as_os_str() == "-" {
+        return Ok(Box::new(std::io::BufWriter::new(std::io::stdout().lock())));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    let file = fs::File::create(path).map_err(|e| format!("Failed to output file {}: {e}", path.display()))?;
+    Ok(Box::new(std::io::BufWriter::new(file)))
+}
+
 /// `base` with its extension replaced by `ext` (`output/x.html` + `csv` → `output/x.csv`).
 pub fn with_extension(base: &str, ext: &str) -> PathBuf {
     if base == "-" {

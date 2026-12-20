@@ -1,6 +1,7 @@
 //! `spin`: piece sets that complete a T-spin on the field.
 
 use super::common::*;
+use std::io::Write;
 use tetris_finger::colorfield::{ColorField, EMPTY, piece_color};
 use tetris_finger::field::{Grid, WIDTH};
 use tetris_finger::fumen::{self, Page};
@@ -230,7 +231,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if csv_java {
         // solution-finder's CSV: Japanese header, no roof column, T rotation as 0/L/2/R and the
         // rows T needs cleared first (always 0 here: T is never split), no name for a plain Regular.
-        let mut text = String::from("テト譜,有効マーク,使用ミノ,使用ミノ数,T-Spinライン数,MINI,名前,トータルクリアライン数,hole,t-rotate,t-x,t-y,t-deleted-linekey\n");
+        // Written line by line: a large result would otherwise sit in memory twice.
+        let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
+        let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
+        let mut w = open_output(&out)?;
+        w.write_all("テト譜,有効マーク,使用ミノ,使用ミノ数,T-Spinライン数,MINI,名前,トータルクリアライン数,hole,t-rotate,t-x,t-y,t-deleted-linekey\n".as_bytes()).map_err(fail)?;
         for s in &solutions {
             let rotate = match s.t.rotation {
                 tetris_finger::piece::Rotation::Spawn => "0",
@@ -252,8 +257,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             } else {
                 ("X", String::new())
             };
-            text.push_str(&format!(
-                "{},{},{},{},{},{mini_mark},{spin_name},{},{},{rotate},{},{},0\n",
+            writeln!(
+                w,
+                "{},{},{},{},{},{mini_mark},{spin_name},{},{},{rotate},{},{},0",
                 link_java(s),
                 s.mark.symbol(),
                 used_pieces(s),
@@ -263,16 +269,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 s.holes,
                 s.t.x,
                 s.t.y
-            ));
+            )
+            .map_err(fail)?;
         }
-        let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
-        write_output(&out, &text)?;
+        w.flush().map_err(fail)?;
     } else if format == "csv" {
-        let mut text = String::from("fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n");
+        let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
+        let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
+        let mut w = open_output(&out)?;
+        w.write_all(b"fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n").map_err(fail)?;
         for s in &solutions {
             let used: String = std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(|p| p.piece.name()).collect();
-            text.push_str(&format!(
-                "{},{},{used},{},{},{},{},{},{},{},{},{},{}\n",
+            writeln!(
+                w,
+                "{},{},{used},{},{},{},{},{},{},{},{},{},{}",
                 link(s),
                 s.mark.symbol(),
                 s.piece_count(),
@@ -285,10 +295,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 s.t.rotation.long_name(),
                 s.t.x,
                 s.t.y
-            ));
+            )
+            .map_err(fail)?;
         }
-        let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
-        write_output(&out, &text)?;
+        w.flush().map_err(fail)?;
     } else {
         let mut html = String::from(
             "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger spin</title></head><body>\n",
