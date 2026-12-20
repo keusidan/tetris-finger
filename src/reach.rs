@@ -239,6 +239,11 @@ impl Movement {
         self.reach_map_kicks(cols, piece, height, false)
     }
 
+    /// The looser map of [`Movement::tspin_possible_with_more_blocks`] (every kick that fits).
+    pub fn loose_reach_map(&self, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        self.reach_map_kicks(cols, piece, height, true)
+    }
+
     /// [`Movement::reach_map`], or with `all_kicks` a looser map where a rotation takes every
     /// kick that fits, not only the first. The looser map contains the real one, and it only
     /// shrinks when blocks are added (every move it allows stays allowed on fewer blocks).
@@ -443,7 +448,15 @@ impl Movement {
         if placement.piece != Piece::T || self.hard_only(Piece::T) {
             return false;
         }
-        let loose = self.reach_map_kicks(cols, Piece::T, height, true);
+        self.tspin_possible_in_loose_map(cols, placement, &self.reach_map_kicks(cols, Piece::T, height, true))
+    }
+
+    /// [`Movement::tspin_possible_with_more_blocks`] given the T's [`Movement::loose_reach_map`]
+    /// on the same board.
+    pub fn tspin_possible_in_loose_map(&self, cols: &Columns, placement: &Placement, loose: &ReachMap) -> bool {
+        if placement.piece != Piece::T || self.hard_only(Piece::T) {
+            return false;
+        }
         let (x, y) = (placement.x as i32, placement.y as i32);
         let reached = Self::harddrop_reachable(cols, placement)
             || self.equivalents[placement.piece.index()][placement.rotation.index()]

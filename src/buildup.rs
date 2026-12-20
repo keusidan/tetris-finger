@@ -99,6 +99,7 @@ pub struct Builder {
 #[derive(Default)]
 struct ReachCache {
     owner: (usize, usize),
+    /// Key: visible field, piece index | 8 for the loose map.
     maps: FxHashMap<(Columns, u8), ReachMap>,
 }
 
@@ -106,19 +107,24 @@ impl ReachCache {
     const MAX_ENTRIES: usize = 1 << 16;
 
     fn get(&mut self, movement: &Movement, cols: &Columns, piece: Piece, height: usize) -> ReachMap {
+        self.get_kind(movement, cols, piece, height, false)
+    }
+
+    fn get_kind(&mut self, movement: &Movement, cols: &Columns, piece: Piece, height: usize, loose: bool) -> ReachMap {
         let owner = (movement as *const Movement as usize, height);
         if self.owner != owner {
             self.maps.clear();
             self.owner = owner;
         }
-        if let Some(map) = self.maps.get(&(*cols, piece.index() as u8)) {
+        let key = (*cols, piece.index() as u8 | if loose { 8 } else { 0 });
+        if let Some(map) = self.maps.get(&key) {
             return *map;
         }
         if self.maps.len() >= Self::MAX_ENTRIES {
             self.maps.clear();
         }
-        let map = movement.reach_map(cols, piece, height);
-        self.maps.insert((*cols, piece.index() as u8), map);
+        let map = if loose { movement.loose_reach_map(cols, piece, height) } else { movement.reach_map(cols, piece, height) };
+        self.maps.insert(key, map);
         map
     }
 }
@@ -135,6 +141,12 @@ struct MemoOwner {
 }
 
 impl Builder {
+    /// [`Movement::reach_map`] (or with `loose` [`Movement::loose_reach_map`]) through this
+    /// builder's cache.
+    pub fn reach_map(&mut self, movement: &Movement, cols: &Columns, piece: Piece, height: usize, loose: bool) -> ReachMap {
+        self.reach.get_kind(movement, cols, piece, height, loose)
+    }
+
     pub fn new() -> Builder {
         Builder::default()
     }

@@ -779,7 +779,7 @@ fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: 
     classify_inner(s, builder, t, rows, extra, set, avail, sources, &mut found);
     // solution-finder applies the necessity filter only together with the roof search.
     let before = out.len();
-    out.extend(found.into_iter().filter(|sol| !s.req.search_roof || all_necessary(s, sol, rows)));
+    out.extend(found.into_iter().filter(|sol| !s.req.search_roof || all_necessary(s, builder, sol, rows)));
     if s.first && out[before..].iter().any(|sol| sol.mark == Mark::Spin) {
         s.stop.store(true, Ordering::Relaxed);
     }
@@ -787,7 +787,7 @@ fn classify(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, extra: 
 
 /// Every piece that does not take part in the T's line clear must be needed: for the
 /// T-spin corners, to hold up another piece, or for the T to rotate in.
-fn all_necessary(s: &Search, sol: &SpinSolution, rows: u16) -> bool {
+fn all_necessary(s: &Search, builder: &mut Builder, sol: &SpinSolution, rows: u16) -> bool {
     let height = s.req.height;
     let field = s.field_def.grid;
     let ops: Vec<Placed> = sol.fill.iter().chain(&sol.roof).copied().collect();
@@ -809,7 +809,7 @@ fn all_necessary(s: &Search, sol: &SpinSolution, rows: u16) -> bool {
             .iter()
             .filter(|&&(dx, dy)| cols.is_filled(t_now.x as i32 + dx, t_now.y as i32 + dy))
             .count();
-        corners < 3 || first_unsupported(field, &others, &sol.t, height).is_some() || t_spin(s.req.movement, &cols, &t_now, height).0 == TSpin::None
+        corners < 3 || first_unsupported(field, &others, &sol.t, height).is_some() || t_spin(builder, s.req.movement, &cols, &t_now, height).0 == TSpin::None
     })
 }
 
@@ -892,7 +892,7 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         let base = scaffold.iter().fold(filled, |g, p| g | mask_of(p));
         let cols = Columns::from_grid(base, height, extra);
         let t_now = visible(t, height, extra);
-        let (kind, name) = t_spin(req.movement, &cols, &t_now, height);
+        let (kind, name) = t_spin(builder, req.movement, &cols, &t_now, height);
         if kind != TSpin::None {
             let order = order_of(builder);
             out.push(make(if order.is_none() { Mark::Unbuildable } else { Mark::Spin }, &scaffold, Vec::new(), order.unwrap_or_default(), kind, name));
@@ -1022,17 +1022,29 @@ fn is_supported(blocks: Grid, p: &Placed, skip: u16) -> bool {
     })
 }
 
-fn t_spin(movement: &Movement, cols: &Columns, t: &Placement, height: usize) -> (TSpin, TSpinName) {
+fn t_spin(builder: &mut Builder, movement: &Movement, cols: &Columns, t: &Placement, height: usize) -> (TSpin, TSpinName) {
     // Fewer than three filled corners is never a T-spin; skip the reachability search then.
     let (x, y) = (t.x as i32, t.y as i32);
     if [(-1, 1), (1, 1), (1, -1), (-1, -1)].iter().filter(|&&(dx, dy)| cols.is_filled(x + dx, y + dy)).count() < 3 {
         return (TSpin::None, TSpinName::Regular);
     }
-    let mut map = None;
+    // Every remaining case needs the T's reach map (`tspin_forms` uses it), so take it from the
+    // cache up front.
+    let mut map = if movement.hard_only(Piece::T) { None } else { Some(builder.reach_map(movement, cols, Piece::T, height, false)) };
     if !movement.reachable(cols, t, height, &mut map) {
         return (TSpin::None, TSpinName::Regular);
     }
     movement.tspin_named(cols, t, height, &mut map)
+}
+
+/// [`Movement::tspin_possible_with_more_blocks`] with the loose map from the builder's cache.
+fn loose_possible(s: &Search, builder: &mut Builder, cols: &Columns, t: &Placement) -> bool {
+    let m = s.req.movement;
+    if m.hard_only(Piece::T) {
+        return false;
+    }
+    let loose = builder.reach_map(m, cols, Piece::T, s.req.height, true);
+    m.tspin_possible_in_loose_map(cols, t, &loose)
 }
 
 fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placed]) -> Option<Vec<Placed>> {
@@ -1165,7 +1177,7 @@ fn search_roof(
     let height = s.req.height;
     let t_mask = mask_of(t);
     if closed(sources, filled)
-        || !s.req.movement.tspin_possible_with_more_blocks(&Columns::from_grid(filled, height, extra), &visible(t, height, extra), height)
+        || !loose_possible(s, builder, &Columns::from_grid(filled, height, extra), &visible(t, height, extra))
     {
         return Vec::new();
     }
@@ -1278,7 +1290,7 @@ fn roof_dfs(
         // A T-spin now is also possible with more blocks, so it is checked first; the looser
         // check below only prunes the larger sets. ([`search_roof`] checks the empty set.)
         let cols = Columns::from_grid(filled, height, c.extra);
-        let (kind, name) = t_spin(c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);
+        let (kind, name) = t_spin(builder, c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);
         if kind != TSpin::None {
             let mut key: Vec<Placed> = chosen.iter().map(|&i| c.candidates[i as usize].placed).collect();
             key.sort();
@@ -1307,7 +1319,7 @@ fn roof_dfs(
         if !loose_checked {
             loose_checked = true;
             let cols = Columns::from_grid(filled, height, c.extra);
-            if !c.s.req.movement.tspin_possible_with_more_blocks(&cols, &visible(c.t, height, c.extra), height) {
+            if !loose_possible(c.s, builder, &cols, &visible(c.t, height, c.extra)) {
                 return;
             }
         }
