@@ -55,6 +55,9 @@ impl Placed {
     }
 
     pub fn cells(&self) -> [(i8, i8); 4] {
+        if self.gap == 0 {
+            return self.base.cells();
+        }
         self.base.shape().cells.map(|(dx, dy)| (self.base.x + dx, self.base.y + dy + self.offset(dy)))
     }
 
@@ -221,6 +224,9 @@ struct Tables {
     by_cell: Vec<Vec<u32>>,
     /// `by_cell` split by piece type: `[cell * 7 + piece index]`.
     by_cell_piece: Vec<Vec<u32>>,
+    /// `by_cell` as bit sets over placement indices: `[cell * occ_words + word]`.
+    occ: Vec<u64>,
+    occ_words: usize,
     /// Every T position avoiding the field.
     ts: Vec<Placement>,
     field: Grid,
@@ -246,7 +252,14 @@ impl Tables {
                 by_cell_piece[c * 7 + pieces[i as usize].piece.index()].push(i);
             }
         }
-        Tables { pieces, masks, by_cell, by_cell_piece, ts, field }
+        let occ_words = pieces.len().div_ceil(64);
+        let mut occ = vec![0u64; height * WIDTH * occ_words];
+        for (c, list) in by_cell.iter().enumerate() {
+            for &i in list {
+                occ[c * occ_words + i as usize / 64] |= 1 << (i % 64);
+            }
+        }
+        Tables { pieces, masks, by_cell, by_cell_piece, occ, occ_words, ts, field }
     }
 }
 
@@ -256,6 +269,8 @@ struct Search<'a> {
     masks: &'a [Grid],
     by_cell: &'a [Vec<u32>],
     by_cell_piece: &'a [Vec<u32>],
+    occ: &'a [u64],
+    occ_words: usize,
     field_def: FieldDef,
     any_order: crate::pattern::Sequences,
     /// Search steps left (see [`run_first`]); `u64::MAX` for a full search.
@@ -456,6 +471,8 @@ fn prepare<'a>(req: &'a SpinRequest<'a>, tables: &'a Tables, budget: u64, first:
         masks: &tables.masks,
         by_cell: &tables.by_cell,
         by_cell_piece: &tables.by_cell_piece,
+        occ: &tables.occ,
+        occ_words: tables.occ_words,
         field_def: FieldDef { height: req.height, grid: field },
         any_order: crate::pattern::Sequences::new(vec![any], total.max(1)),
         budget: AtomicU64::new(budget),
@@ -1006,6 +1023,11 @@ fn is_supported(blocks: Grid, p: &Placed, skip: u16) -> bool {
 }
 
 fn t_spin(movement: &Movement, cols: &Columns, t: &Placement, height: usize) -> (TSpin, TSpinName) {
+    // Fewer than three filled corners is never a T-spin; skip the reachability search then.
+    let (x, y) = (t.x as i32, t.y as i32);
+    if [(-1, 1), (1, 1), (1, -1), (-1, -1)].iter().filter(|&&(dx, dy)| cols.is_filled(x + dx, y + dy)).count() < 3 {
+        return (TSpin::None, TSpinName::Regular);
+    }
     let mut map = None;
     if !movement.reachable(cols, t, height, &mut map) {
         return (TSpin::None, TSpinName::Regular);
@@ -1150,11 +1172,33 @@ fn search_roof(
     // Rows left once the extra rows are gone, bottom up: a roof piece rests on the cell
     // below one of its cells in that frame.
     let kept: Vec<usize> = (0..height).filter(|&r| extra & (1 << r) == 0).collect();
-    let candidates: Vec<RoofPiece> = (0..s.pieces.len())
+    // Placements avoiding the blocked cells, as a bit set (same order as `s.pieces`).
+    let words = s.occ_words;
+    let mut free = vec![!0u64; words];
+    if s.pieces.len() % 64 != 0 {
+        free[words - 1] = (1u64 << (s.pieces.len() % 64)) - 1;
+    }
+    let mut blocked = (filled | t_mask | forbidden) & area_mask(height);
+    while blocked != 0 {
+        let c = blocked.trailing_zeros() as usize;
+        for (f, &o) in free.iter_mut().zip(&s.occ[c * words..(c + 1) * words]) {
+            *f &= !o;
+        }
+        blocked &= blocked - 1;
+    }
+    let free_indices = free.iter().enumerate().flat_map(|(w, &bits)| {
+        std::iter::successors((bits != 0).then_some(bits), |&b| {
+            let b = b & (b - 1);
+            (b != 0).then_some(b)
+        })
+        .map(move |b| w * 64 + b.trailing_zeros() as usize)
+    });
+    let candidates: Vec<RoofPiece> = free_indices
         .filter_map(|i| {
             let (p, m) = (s.pieces[i], s.masks[i]);
+            debug_assert!(m & (filled | t_mask | forbidden) == 0);
             // A piece that closes every kick source can be in no roof.
-            if m & (filled | t_mask | forbidden) != 0 || remaining.get(p.piece) == 0 || p.need() & !extra != 0 || closed(sources, filled | m) {
+            if remaining.get(p.piece) == 0 || p.need() & !extra != 0 || closed(sources, filled | m) {
                 return None;
             }
             let (mut support, mut on_floor) = (0, false);
@@ -1226,15 +1270,14 @@ fn roof_dfs(
         if !seen.insert(key) {
             return;
         }
-        // Roof pieces only add blocks: when no T-spin is possible even with more blocks, neither
-        // this set nor any larger one is a roof. ([`search_roof`] checks the empty set.)
+        // Roof pieces only add blocks: when every kick source is closed, neither this set nor
+        // any larger one is a roof.
         if closed(c.sources, filled) {
             return;
         }
+        // A T-spin now is also possible with more blocks, so it is checked first; the looser
+        // check below only prunes the larger sets. ([`search_roof`] checks the empty set.)
         let cols = Columns::from_grid(filled, height, c.extra);
-        if !c.s.req.movement.tspin_possible_with_more_blocks(&cols, &visible(c.t, height, c.extra), height) {
-            return;
-        }
         let (kind, name) = t_spin(c.s.req.movement, &cols, &visible(c.t, height, c.extra), height);
         if kind != TSpin::None {
             let mut key: Vec<Placed> = chosen.iter().map(|&i| c.candidates[i as usize].placed).collect();
@@ -1251,6 +1294,8 @@ fn roof_dfs(
     if chosen.len() >= c.k {
         return;
     }
+    // Checked once a larger set is about to be tried (the empty set was checked by the caller).
+    let mut loose_checked = chosen.is_empty();
     for (i, p) in c.candidates.iter().enumerate() {
         if p.mask & (filled | t_mask) != 0 || remaining.get(p.placed.piece) == 0 || !(p.on_floor || p.support & filled != 0) {
             continue;
@@ -1258,6 +1303,13 @@ fn roof_dfs(
         let next = filled | p.mask;
         if full_rows(next, height) != c.extra || full_rows(next | t_mask, height) != c.rows | c.extra {
             continue;
+        }
+        if !loose_checked {
+            loose_checked = true;
+            let cols = Columns::from_grid(filled, height, c.extra);
+            if !c.s.req.movement.tspin_possible_with_more_blocks(&cols, &visible(c.t, height, c.extra), height) {
+                return;
+            }
         }
         chosen.push(i as u32);
         roof_dfs(c, builder, next, remove(remaining, p.placed.piece), chosen, seen, found);
