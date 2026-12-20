@@ -297,6 +297,28 @@ struct Cover<'s> {
     /// the pieces chosen so far.
     cands: Vec<Cand>,
     start: Vec<u32>,
+    /// Optional cut: no T-spin can follow once the T is on the ground and every kick source
+    /// is blocked (see [`Entry`]).
+    entry: Option<Entry>,
+}
+
+/// The cells each kick source into the T's slot needs empty, and the cells under the T,
+/// as grid bits. Pieces only add blocks, so once `base` and the chosen pieces put a block
+/// under the T (or the T is on the floor) and block every source, every cover below that
+/// node is skipped by the same test the finished sets get.
+struct Entry {
+    base: Grid,
+    ground: Grid,
+    on_floor: bool,
+    sources: Vec<Grid>,
+}
+
+impl Entry {
+    #[inline(always)]
+    fn closed(&self, used: Grid) -> bool {
+        let grid = self.base | used;
+        (self.on_floor || grid & self.ground != 0) && self.sources.iter().all(|&m| m & grid != 0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -332,7 +354,7 @@ impl<'s> Cover<'s> {
             }
             start[c + 1] = cands.len() as u32;
         }
-        Cover { s, required, avail, cands, start }
+        Cover { s, required, avail, cands, start, entry: None }
     }
 
     fn cands(&self, cell: usize) -> &[Cand] {
@@ -377,6 +399,9 @@ impl<'s> Cover<'s> {
 
     fn run(&self, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, emit: &mut impl FnMut(&[u32])) {
         if !self.s.step() {
+            return;
+        }
+        if self.entry.as_ref().is_some_and(|e| e.closed(used)) {
             return;
         }
         let uncovered = self.required & !used;
@@ -551,7 +576,6 @@ fn search_t(s: &Search, builder: &mut Builder, t: &Placement, fill_rows: u16, av
     let reach_top = (req.fill_top + 3).min(req.height);
     let other_rows = (req.fill_bottom..reach_top).fold(0u16, |r, y| r | 1 << y) & !t_rows;
     let mut out = Vec::new();
-    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
 
     // Rows the T clears: a subset of its rows touching the fill range.
     let mut sub = clearable;
@@ -568,7 +592,7 @@ fn search_t(s: &Search, builder: &mut Builder, t: &Placement, fill_rows: u16, av
         let mut esub = other_rows;
         loop {
             let extra = esub;
-            search_rows(s, builder, t, rows, extra, fill_rows, avail, &mut seen, &mut out);
+            search_rows(s, builder, t, rows, extra, fill_rows, avail, &mut out);
             if esub == 0 || s.stopped() {
                 break;
             }
@@ -587,7 +611,6 @@ fn search_rows(
     extra: u16,
     fill_rows: u16,
     avail: PieceCounter,
-    seen: &mut FxHashSet<Vec<u32>>,
     out: &mut Vec<SpinSolution>,
 ) {
     let height = s.req.height;
@@ -652,12 +675,15 @@ fn search_rows(
         let under: Vec<(i32, i32)> = t_cells.iter().map(|&(x, y)| (x as i32, y as i32 - 1)).collect();
         (sources, to_grid(&under), under.iter().any(|&(_, y)| y < 0))
     };
+    // A set is kept only under the one (rows, extra) pair it really clears, so duplicates
+    // can only come from the corner choices below.
+    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
     for choice in 0u32..(1 << open.len()) {
         if choice.count_ones() as usize != need {
             continue;
         }
         let corners = (0..open.len()).filter(|&i| choice & (1 << i) != 0).fold(0, |m, i| m | open[i]);
-        let cover = Cover::new(
+        let mut cover = Cover::new(
             s,
             extra,
             row_cells,
@@ -667,6 +693,11 @@ fn search_rows(
             row_mask(full & !fill_rows, height),
             row_mask(full & fill_rows, height),
         );
+        // Scaffold and roof pieces only add blocks, so once the field and the pieces chosen so
+        // far put a block under the T and block every kick source, no T-spin of any kind can
+        // follow, and the whole branch is skipped. `classify` would still list a set whose T
+        // floats as unbuildable, so only a T on the ground counts.
+        cover.entry = Some(Entry { base: field, ground, on_floor, sources: sources.clone() });
         if s.stopped() {
             return;
         }
@@ -678,6 +709,11 @@ fn search_rows(
             }
             let mut set = chosen.to_vec();
             set.sort_unstable();
+            // The other pieces complete exactly `extra`; the T completes `rows`.
+            let grid = set.iter().fold(field, |g, &i| g | s.masks[i as usize]);
+            if full_rows(grid, height) != extra || full_rows(grid | t_mask, height) != full {
+                return;
+            }
             if !seen.insert(set.clone()) || !incidental(s, t, rows | extra, fill_rows, &set) {
                 return;
             }
@@ -696,14 +732,6 @@ fn search_rows(
                 if corners >= 3 {
                     return;
                 }
-            }
-            // Scaffold and roof pieces only add blocks, so when the field and the fill pieces
-            // already block every kick source, no T-spin of any kind can follow. `classify`
-            // would still list the set as unbuildable when the T floats, so only sets whose T
-            // is on the ground are skipped.
-            let grid = set.iter().fold(field, |g, &i| g | s.masks[i as usize]);
-            if (on_floor || grid & ground != 0) && sources.iter().all(|&m| m & grid != 0) {
-                return;
             }
             classify(s, builder, t, rows, extra, &set, avail, &sources, out);
         });
