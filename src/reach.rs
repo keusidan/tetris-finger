@@ -459,46 +459,41 @@ impl Movement {
         })
     }
 
-    /// Cells besides the T's own that every possible last rotation into `placement` needs
-    /// empty, given cells that stay filled whatever else is placed (`known`); `None` when no
-    /// rotation can end there. A kick source is dropped when it hits a known cell, or when an
-    /// earlier kick of the same rotation lands only on cells that must be empty anyway (the
-    /// T's and the source's), as that kick would win. Corners are not checked.
-    pub fn tspin_needs_empty(&self, placement: &Placement, known: impl Fn(i32, i32) -> bool) -> Option<Vec<(i32, i32)>> {
+    /// The kick sources a last rotation into `placement` can come from, each as its cells
+    /// besides the T's own (all must be empty), given cells that stay filled whatever else is
+    /// placed (`known`). Every T-spin, mini and named ones included, ends with one of these
+    /// rotations; none are left when no rotation can end there. A source is dropped when it
+    /// hits a known cell, or when an earlier kick of the same rotation lands only on cells
+    /// that must be empty anyway (the T's and the source's), as that kick would win. Corners
+    /// are not checked.
+    pub fn tspin_sources(&self, placement: &Placement, known: impl Fn(i32, i32) -> bool) -> Vec<Vec<(i32, i32)>> {
+        let mut sources = Vec::new();
         if placement.piece != Piece::T || self.hard_only(Piece::T) {
-            return None;
+            return sources;
         }
         let cells_at = |r: Rotation, x: i32, y: i32| shape(Piece::T, r).cells.map(|(dx, dy)| (x + dx as i32, y + dy as i32));
         let (x, y) = (placement.x as i32, placement.y as i32);
         let t_cells = cells_at(placement.rotation, x, y);
-        let mut need: Option<Vec<(i32, i32)>> = None;
         for &direction in &self.directions {
             for from in Rotation::ALL.into_iter().filter(|&r| direction.apply(r) == placement.rotation) {
                 let kicks = self.system.kicks(Piece::T, from, direction);
                 for (k, &(kx, ky)) in kicks.iter().enumerate() {
-                    let source = cells_at(from, x - kx as i32, y - ky as i32);
+                    let (sx, sy) = (x - kx as i32, y - ky as i32);
+                    let source = cells_at(from, sx, sy);
                     if source.iter().any(|&(cx, cy)| known(cx, cy)) {
                         continue;
                     }
                     let free = |c: &(i32, i32)| {
                         (0..WIDTH as i32).contains(&c.0) && (0..32).contains(&c.1) && (t_cells.contains(c) || source.contains(c))
                     };
-                    let (sx, sy) = (x - kx as i32, y - ky as i32);
                     if kicks[..k].iter().any(|&(ex, ey)| cells_at(placement.rotation, sx + ex as i32, sy + ey as i32).iter().all(free)) {
                         continue;
                     }
-                    let own = source.into_iter().filter(|c| !t_cells.contains(c));
-                    need = Some(match need {
-                        None => own.collect(),
-                        Some(prev) => {
-                            let own: Vec<(i32, i32)> = own.collect();
-                            prev.into_iter().filter(|c| own.contains(c)).collect()
-                        }
-                    });
+                    sources.push(source.into_iter().filter(|c| !t_cells.contains(c)).collect());
                 }
             }
         }
-        need
+        sources
     }
 
     /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?
@@ -629,59 +624,85 @@ mod tests {
     /// kick (0 to R, 5th test) and the upside-down drop (2 to R, 4th test) are left, and both
     /// need the two cells above the slot's top empty. Next to the wall only the shelf is left.
     #[test]
-    fn tst_slot_needs_the_cells_above_it_empty() {
+    fn tst_slot_sources() {
         let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
-        let needs = |t: Placement| {
+        let sources = |t: Placement| {
             let cells = t.cells();
-            let mut need = m
-                .tspin_needs_empty(&t, |x, y| {
-                    !(0..WIDTH as i32).contains(&x) || y < 0 || ((0..3).contains(&y) && !cells.contains(&(x as i8, y as i8)))
-                })
-                .unwrap();
-            need.sort_unstable();
-            need
+            let mut all = m.tspin_sources(&t, |x, y| {
+                !(0..WIDTH as i32).contains(&x) || y < 0 || ((0..3).contains(&y) && !cells.contains(&(x as i8, y as i8)))
+            });
+            for s in &mut all {
+                s.sort_unstable();
+            }
+            all.sort_unstable();
+            all
         };
-        assert_eq!(needs(Placement { piece: Piece::T, rotation: Rotation::Right, x: 4, y: 1 }), vec![(4, 3), (5, 3)]);
-        assert_eq!(needs(Placement { piece: Piece::T, rotation: Rotation::Left, x: 4, y: 1 }), vec![(3, 3), (4, 3)]);
-        assert_eq!(needs(Placement { piece: Piece::T, rotation: Rotation::Right, x: 0, y: 1 }), vec![(0, 3), (1, 3), (1, 4), (2, 3)]);
+        let right = sources(Placement { piece: Piece::T, rotation: Rotation::Right, x: 4, y: 1 });
+        assert_eq!(right, vec![vec![(3, 3), (4, 3), (5, 3)], vec![(4, 3), (5, 3), (5, 4), (6, 3)]]);
+        let left = sources(Placement { piece: Piece::T, rotation: Rotation::Left, x: 4, y: 1 });
+        assert_eq!(left, vec![vec![(2, 3), (3, 3), (3, 4), (4, 3)], vec![(3, 3), (4, 3), (5, 3)]]);
+        let wall = sources(Placement { piece: Piece::T, rotation: Rotation::Right, x: 0, y: 1 });
+        assert_eq!(wall, vec![vec![(0, 3), (1, 3), (1, 4), (2, 3)]]);
     }
 
-    /// On random boards above a T-spin triple slot, a T-spin never happens while a cell that
-    /// `tspin_needs_empty` asks for is filled.
+    /// On random boards, a T-spin (of any kind: mini, FIN, ISO, NEO) never happens while every source that
+    /// `tspin_sources` gives has a filled cell. Known cells: the rows the T completes.
     #[test]
-    fn tspin_needs_empty_never_rules_out_a_tspin() {
-        let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
-        let mut seed = 0x2545_f491_u32;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        let (mut spins, mut ruled_out) = (0, 0);
-        for i in 0..4000 {
-            let t = Placement { piece: Piece::T, rotation: if i % 2 == 0 { Rotation::Right } else { Rotation::Left }, x: 1 + (i / 2 % 8) as i8, y: 1 };
-            let cells = t.cells();
-            let mut grid = 0u128;
-            for y in 0..3 {
-                for x in 0..WIDTH {
-                    if !cells.contains(&(x as i8, y as i8)) {
-                        grid |= crate::field::bit(x, y);
+    fn tspin_sources_never_rule_out_a_tspin() {
+        for system in [RotationSystem::srs(), RotationSystem::tetrio_srs(), RotationSystem::jstris180()] {
+            let m = Movement::new(system, DropType::Softdrop).unwrap();
+            let mut seed = 0x2545_f491_u32;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let (mut spins, mut ruled_out) = (0, 0);
+            let mut kinds = Vec::new();
+            for _ in 0..300_000 {
+                let rotation = Rotation::ALL[(next() % 4) as usize];
+                let t = Placement { piece: Piece::T, rotation, x: (next() % 10) as i8, y: 1 + (next() % 2) as i8 };
+                let cells = t.cells();
+                if cells.iter().any(|&(x, y)| !(0..WIDTH as i8).contains(&x) || y < 0) {
+                    continue;
+                }
+                // The T completes the rows it touches that are full but for its cells; the
+                // other rows get random blocks.
+                let t_rows: Vec<i8> = cells.iter().map(|c| c.1).collect();
+                let full: Vec<i8> = t_rows.iter().copied().filter(|_| next() % 4 != 0).collect();
+                let density = 2 + next() % 3;
+                let mut grid = 0u128;
+                for y in 0..8i8 {
+                    for x in 0..WIDTH as i8 {
+                        if cells.contains(&(x, y)) {
+                            continue;
+                        }
+                        if full.contains(&y) || next() % density == 0 {
+                            grid |= crate::field::bit(x as usize, y as usize);
+                        }
                     }
                 }
+                let c = Columns::from_grid(grid, 8, 0);
+                let known = |x: i32, y: i32| {
+                    !(0..WIDTH as i32).contains(&x) || y < 0 || (full.contains(&(y as i8)) && !cells.contains(&(x as i8, y as i8)))
+                };
+                let blocked = m.tspin_sources(&t, known).iter().all(|s| s.iter().any(|&(x, y)| c.is_filled(x, y)));
+                let kind = m.tspin_named(&c, &t, 8, &mut None);
+                let spin = kind.0 != TSpin::None;
+                assert!(!(blocked && spin), "ruled out a T-spin {kind:?}: t {t:?} grid {grid:x}");
+                if spin && !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+                spins += spin as usize;
+                ruled_out += blocked as usize;
             }
-            for _ in 0..(next() % 6) {
-                grid |= crate::field::bit((next() % 10) as usize, 3 + (next() % 3) as usize);
+            assert!(spins > 0 && ruled_out > 0);
+            // Mini and named T-spins were among the cases.
+            for kind in [(TSpin::Mini, TSpinName::Regular), (TSpin::Mini, TSpinName::Neo), (TSpin::Regular, TSpinName::Fin), (TSpin::Regular, TSpinName::Iso)] {
+                assert!(kinds.contains(&kind), "no {kind:?} among {kinds:?}");
             }
-            let c = Columns::from_grid(grid, 8, 0);
-            let need = m.tspin_needs_empty(&t, |x, y| !(0..WIDTH as i32).contains(&x) || y < 0 || ((0..3).contains(&y) && !cells.contains(&(x as i8, y as i8))));
-            let blocked = need.is_none_or(|n| n.iter().any(|&(x, y)| c.is_filled(x, y)));
-            let spin = m.tspin(&c, &t, 8, &mut None) != TSpin::None;
-            assert!(!(blocked && spin), "ruled out a T-spin: t {t:?} grid {grid:x}");
-            spins += spin as usize;
-            ruled_out += blocked as usize;
         }
-        assert!(spins > 0 && ruled_out > 0);
     }
 
     #[test]

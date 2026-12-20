@@ -621,16 +621,26 @@ fn search_rows(
     }
     // Cells that every last rotation of the T into its slot needs empty, in the frame without
     // the extra rows (`None`: no rotation can end there). The T's cleared rows stay full there.
-    let t_now = visible(t, height, extra);
-    let entry = {
+    // Every way the T can rotate into its slot, as seen once the extra rows are gone: the
+    // cells each kick source needs empty (as grid bits), and the cells under the T. Cells
+    // filled for good (walls, the floor, the field, and the rows the T completes) rule a
+    // source out up front.
+    let (sources, ground, on_floor) = {
+        let t_now = visible(t, height, extra);
         let t_cells = t_now.cells();
-        let below = |r: usize| (extra & ((1u16 << r) - 1)).count_ones() as usize;
-        let vis_rows = (0..height).filter(|&r| rows & (1 << r) != 0).fold(0u32, |m, r| m | 1 << (r - below(r)));
-        s.req.movement.tspin_needs_empty(&t_now, |x, y| {
-            !(0..WIDTH as i32).contains(&x)
-                || y < 0
-                || ((0..32).contains(&y) && vis_rows & (1 << y) != 0 && !t_cells.contains(&(x as i8, y as i8)))
-        })
+        let kept: Vec<usize> = (0..height).filter(|&r| extra & (1 << r) == 0).collect();
+        let field_now = Columns::from_grid(field, height, extra);
+        let vis_rows = kept.iter().enumerate().filter(|&(_, &r)| rows & (1 << r) != 0).fold(0u32, |m, (v, _)| m | 1 << v);
+        let known = |x: i32, y: i32| {
+            field_now.is_filled(x, y) || ((0..32).contains(&y) && vis_rows & (1 << y) != 0 && !t_cells.contains(&(x as i8, y as i8)))
+        };
+        // Cells above the field can never be filled, so they are left out.
+        let to_grid = |cells: &[(i32, i32)]| {
+            cells.iter().filter(|&&(x, y)| (0..WIDTH as i32).contains(&x) && y >= 0 && (y as usize) < kept.len()).fold(0 as Grid, |m, &(x, y)| m | bit(x as usize, kept[y as usize]))
+        };
+        let sources: Vec<Grid> = s.req.movement.tspin_sources(&t_now, known).iter().map(|c| to_grid(c)).collect();
+        let under: Vec<(i32, i32)> = t_cells.iter().map(|&(x, y)| (x as i32, y as i32 - 1)).collect();
+        (sources, to_grid(&under), under.iter().any(|&(_, y)| y < 0))
     };
     for choice in 0u32..(1 << open.len()) {
         if choice.count_ones() as usize != need {
@@ -677,12 +687,12 @@ fn search_rows(
                     return;
                 }
             }
-            // Scaffold and roof pieces only add blocks, so a fill set that already shuts the T
-            // out can never give a T-spin. `classify` would still list it as unbuildable when
-            // the T floats, so only sets whose T is on the ground are skipped.
+            // Scaffold and roof pieces only add blocks, so when the field and the fill pieces
+            // already block every kick source, no T-spin of any kind can follow. `classify`
+            // would still list the set as unbuildable when the T floats, so only sets whose T
+            // is on the ground are skipped.
             let grid = set.iter().fold(field, |g, &i| g | s.masks[i as usize]);
-            let cols = Columns::from_grid(grid, height, extra);
-            if Movement::on_ground(&cols, &t_now) && entry.as_ref().is_none_or(|cells| cells.iter().any(|&(x, y)| cols.is_filled(x, y))) {
+            if (on_floor || grid & ground != 0) && sources.iter().all(|&m| m & grid != 0) {
                 return;
             }
             classify(s, builder, t, rows, extra, &set, avail, out);
