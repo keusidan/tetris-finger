@@ -8,6 +8,7 @@
 //! * [`reach`] — movement search (bitboard flood fill)
 //! * [`pack`] — perfect-clear piece set enumeration
 //! * [`buildup`] — build order search with hold
+//! * [`pcexist`] — does a perfect clear exist, for many piece supplies on one field at once
 //! * [`path`] — the `path` command
 //! * [`lut`] — precomputed 4-line perfect-clear table
 //! * [`spin`] — the `spin` command (T-spin setups with scaffolds and roofs)
@@ -26,6 +27,7 @@ pub mod nextbag;
 pub mod pack;
 pub mod path;
 pub mod path_hold;
+pub mod pcexist;
 pub mod percent;
 pub mod pattern;
 pub mod piece;

@@ -206,6 +206,7 @@ src/
   pack.rs     空きマスを埋めるミノ集合の列挙（完全被覆）
   buildup.rs  ミノ集合を、パターンのミノ順とホールドで実際に積めるかの判定
   path.rs     path コマンド本体（rayon で並列化）
+  pcexist.rs  1 つの盤面で、残りミノの組ごとにパフェがあるかをまとめて判定（ライブラリのみ。ミノ順は問わない）
   percent.rs  percent: 組める手の和集合グラフ（StackGraph）とミノ順オートマトンの積をメモ化して評価
   cover.rs    cover: テト譜の配置を元座標のミノ集合に戻し、percent と同じ評価器を使う
   setup.rs    setup: fill マスの完全被覆 + 積める順の数え上げ

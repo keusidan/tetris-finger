@@ -33,8 +33,8 @@ pub struct Packer {
     /// Indices into `pieces`, grouped by the lowest cell each piece covers.
     by_min_cell: Vec<Vec<u32>>,
     /// Indices into `pieces`, for every cell the piece covers.
-    by_cell: Vec<Vec<u32>>,
-    area: Grid,
+    pub(crate) by_cell: Vec<Vec<u32>>,
+    pub(crate) area: Grid,
 }
 
 /// Visit every increasing choice of `k` rows out of `0..height`.
@@ -229,7 +229,7 @@ impl Packer {
     /// fit later. A cell with no fitting piece therefore stays uncoverable, and the cut drops
     /// no cover. A cell that only one piece type fills (a one-wide well only an I fills, say)
     /// is branched on first, so a missing piece type shows at once.
-    fn fewest_fits(&self, filled: Grid, types: u8) -> Option<usize> {
+    pub(crate) fn fewest_fits(&self, filled: Grid, types: u8) -> Option<usize> {
         let mut best = (usize::MAX, 0);
         let mut cells = self.area & !filled;
         while cells != 0 {
@@ -273,7 +273,7 @@ impl Packer {
     /// Pieces without `need` can always go first, so they never block a row; a
     /// failure therefore needs a cycle among separated pieces, and adding pieces
     /// never turns a failure into a success (so partial sets can be pruned).
-    fn rows_clearable(&self, separated: &[(u16, u16)]) -> bool {
+    pub(crate) fn rows_clearable(&self, separated: &[(u16, u16)]) -> bool {
         let fill: u16 = ((1u32 << self.height) - 1) as u16;
         let mut cleared: u16 = 0;
         let mut pending: u32 = if separated.len() >= 32 { u32::MAX } else { (1u32 << separated.len()) - 1 };
@@ -304,7 +304,7 @@ impl Packer {
 
 /// `p` avoids `filled` and its type is in `types` (a bit per piece index).
 #[inline(always)]
-fn fits(p: &PackPiece, filled: Grid, types: u8) -> bool {
+pub(crate) fn fits(p: &PackPiece, filled: Grid, types: u8) -> bool {
     p.mask & filled == 0 && types >> p.piece.index() & 1 != 0
 }
 
@@ -328,6 +328,12 @@ const EVEN_COLUMNS: Grid = {
 /// So the remaining pieces must be able to absorb the imbalance.
 #[inline]
 pub fn parity_feasible(empty: Grid, counter: PieceCounter, counters: &CounterFilter) -> bool {
+    parity_feasible_within(empty, counter, counters.max_counts())
+}
+
+/// [`parity_feasible`] given the most of each piece that can be used in all.
+#[inline]
+pub(crate) fn parity_feasible_within(empty: Grid, counter: PieceCounter, max: &[u8; 7]) -> bool {
     let even = (empty & EVEN_COLUMNS).count_ones() as i32;
     let odd = (empty & !EVEN_COLUMNS).count_ones() as i32;
     let imbalance = (even - odd).unsigned_abs();
@@ -335,7 +341,6 @@ pub fn parity_feasible(empty: Grid, counter: PieceCounter, counters: &CounterFil
         return true;
     }
     let pieces = empty.count_ones() / 4;
-    let max = counters.max_counts();
     let left = |p: Piece| (max[p.index()] as u32).saturating_sub(counter.get(p) as u32);
     let i = left(Piece::I).min(pieces);
     let ljt = (left(Piece::L) + left(Piece::J) + left(Piece::T)).min(pieces - i);
