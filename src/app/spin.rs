@@ -8,7 +8,7 @@ use tetris_finger::fumen::{self, Page};
 use tetris_finger::pattern::Sequences;
 use tetris_finger::piece::{Piece, Placement};
 use tetris_finger::reach::{DropType, Movement, TSpin, TSpinName};
-use tetris_finger::spin::{self, Mark, Placed, SpinRequest, SpinSolution};
+use tetris_finger::spin::{self, Mark, Placed, Side, SpinRequest, SpinSolution};
 
 pub const SPEC: Spec = &[
     ("h", "help", Kind::Flag),
@@ -27,6 +27,7 @@ pub const SPEC: Spec = &[
     ("ms", "max-solutions", Kind::Value),
     ("or", "order", Kind::Value),
     ("cj", "csv-java", Kind::Flag),
+    ("mc", "mirror-check", Kind::Flag),
     ("fo", "format", Kind::Value),
     ("K", "kicks", Kind::Value),
     ("fp", "field-path", Kind::Value),
@@ -97,6 +98,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if csv_java && format != "csv" {
         return Err(format!("--csv-java writes a CSV file, but --format is {format}"));
     }
+    let mirror_check = opts.has("mirror-check");
+    if mirror_check && (csv_java || format != "csv") {
+        return Err("--mirror-check needs --format csv (it adds a column)".to_owned());
+    }
     let split = opts.yes_no("split", false)?;
     let max_solutions = opts.count_or_all("max-solutions", None)?;
     // `--csv-java` lists solutions by priority like solution-finder unless `--order` says otherwise.
@@ -115,7 +120,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("Specified piece size should be greater than 1".to_owned());
     }
     let kicks = tetris_finger::kicks::RotationSystem::load(opts.get("kicks").unwrap_or("srs"))?;
-    let movement = Movement::new(kicks, DropType::Softdrop)?;
+    let mut movement = Movement::new(kicks, DropType::Softdrop)?;
+    if mirror_check {
+        movement = movement.with_mirror_check();
+    }
 
     let grid: Grid = field.grid_where(margin, |c| c != EMPTY);
 
@@ -148,6 +156,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let all = pool.install(|| spin::run(&request))?;
     log.out("# Search");
     log.out(format!("  -> time = {} ms", start.elapsed().as_millis()));
+    if mirror_check {
+        let one_side = (0..all.len()).filter(|&i| keep(all.head(i).mark) && all.head(i).side != Side::Both).count();
+        log.out(format!("  -> solutions on one of the field and its mirror image only: {one_side}"));
+    }
     log.out("");
     let pieces_label = |s: &SpinSolution| std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(label).collect::<Vec<_>>().join(" ");
     // Indices into `all`; a solution is rebuilt in full only where its pieces are needed.
@@ -280,13 +292,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
         let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
         let mut w = open_output(&out)?;
-        w.write_all(b"fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y\n").map_err(fail)?;
+        let side_header = if mirror_check { ",side" } else { "" };
+        writeln!(w, "fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y{side_header}").map_err(fail)?;
         for &i in &solutions {
             let s = &all.get(i);
             let used: String = std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(|p| p.piece.name()).collect();
             writeln!(
                 w,
-                "{},{},{used},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{used},{},{},{},{},{},{},{},{},{},{}{}",
                 link(s),
                 s.mark.symbol(),
                 s.piece_count(),
@@ -298,7 +311,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 s.roof.len(),
                 s.t.rotation.long_name(),
                 s.t.x,
-                s.t.y
+                s.t.y,
+                if mirror_check { format!(",{}", s.side.name()) } else { String::new() }
             )
             .map_err(fail)?;
         }

@@ -92,6 +92,11 @@ pub struct Builder {
     /// Reachable positions per (visible field, piece), shared by every candidate this builder checks:
     /// candidate sets of one search share most of their intermediate fields.
     reach: ReachCache,
+    /// Did an answer in `placeable` for this set differ on the field's mirror image? Only watched
+    /// with [`Movement::with_mirror_check`].
+    mirror_differs: bool,
+    /// Reachable positions and searches with [`Movement::mirror`].
+    mirror: Option<Box<Builder>>,
 }
 
 /// Flood-fill results keyed by the visible field and the piece. Valid for one movement and clear
@@ -167,6 +172,7 @@ impl Builder {
         }
         self.placeable.reset(pieces.len() + 3);
         self.completable.reset(pieces.len());
+        self.mirror_differs = false;
         self.memo_for = Some(MemoOwner {
             pieces: pieces.iter().map(|&&p| p).collect(),
             grid: ctx.field.grid,
@@ -208,6 +214,25 @@ impl Builder {
             }
         }
         None
+    }
+
+    /// Did the search about the last piece set meet a position that is reachable here but not on the
+    /// field's mirror image, or the other way round? `false` proves that every query about that set
+    /// has the same answer on both. Needs [`Movement::with_mirror_check`].
+    pub fn mirror_differs(&self) -> bool {
+        self.mirror_differs
+    }
+
+    /// [`Builder::find_order`] here and on the field's mirror image (its order is given for the
+    /// pieces on this field). The second search only runs when the first one met a difference.
+    /// Needs [`Movement::with_mirror_check`].
+    pub fn find_order_mirrored(&mut self, ctx: &BuildContext, pieces: &[&PackPiece]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let here = self.find_order(ctx, pieces);
+        let image = match ctx.movement.mirror() {
+            Some(movement) if self.mirror_differs => self.mirror.get_or_insert_default().find_order(&BuildContext { movement, ..*ctx }, pieces),
+            _ => here.clone(),
+        };
+        (here, image)
     }
 
     /// For a piece set that can be stacked in some order, report every move
@@ -488,8 +513,15 @@ impl Builder {
                 if map.is_none() && !Movement::harddrop_reachable(&cols, &placement) && !ctx.movement.hard_only(piece) {
                     map = Some(self.reach.get(ctx.movement, &cols, piece, height));
                 }
-                if ctx.movement.reachable(&cols, &placement, height, &mut map) {
+                let reachable = ctx.movement.reachable(&cols, &placement, height, &mut map);
+                if reachable {
                     mask |= 1 << i;
+                }
+                if map.is_some() && !self.mirror_differs
+                    && let Some(image) = ctx.movement.mirror_for(piece)
+                {
+                    let mut image_map = Some(self.mirror.get_or_insert_default().reach.get(image, &cols, piece, height));
+                    self.mirror_differs = image.reachable(&cols, &placement, height, &mut image_map) != reachable;
                 }
             }
         }

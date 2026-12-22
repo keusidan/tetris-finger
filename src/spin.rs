@@ -129,9 +129,33 @@ impl Mark {
     }
 }
 
+/// Which field a solution belongs to when the request's movement was made
+/// [`Movement::with_mirror_check`]: the given one, its mirror image (with every piece mirrored) or
+/// both. Kicks are not always left-right symmetric, so the two can differ; a solution on only one
+/// of them, or with another mark or build order on each, is listed per field. Without the check
+/// every solution is `Both` and says nothing about the mirror image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    Both,
+    Field,
+    Mirror,
+}
+
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Both => "both",
+            Side::Field => "field",
+            Side::Mirror => "mirror",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpinSolution {
     pub mark: Mark,
+    /// The positions are always given on the request's field.
+    pub side: Side,
     pub t: Placement,
     /// Pieces that fill the cleared rows and the T corners, then scaffolds that hold them up.
     pub fill: Vec<Placed>,
@@ -170,6 +194,7 @@ impl SpinSolution {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpinHead {
     pub mark: Mark,
+    pub side: Side,
     pub t: Placement,
     pub kind: TSpin,
     pub name: TSpinName,
@@ -205,6 +230,7 @@ struct SpinRec {
     roof: u8,
     order: u8,
     mark: Mark,
+    side: Side,
     t: Placement,
     kind: TSpin,
     name: TSpinName,
@@ -245,6 +271,7 @@ impl SpinChunk {
             roof: s.roof.len() as u8,
             order: s.order.len() as u8,
             mark: s.mark,
+            side: s.side,
             t: s.t,
             kind: s.kind,
             name: s.name,
@@ -308,6 +335,7 @@ impl SpinSolutions {
         let r = &self.recs[i];
         SpinHead {
             mark: r.mark,
+            side: r.side,
             t: r.t,
             kind: r.kind,
             name: r.name,
@@ -324,6 +352,7 @@ impl SpinSolutions {
         let n = r.fill as usize + r.roof as usize;
         SpinSolution {
             mark: r.mark,
+            side: r.side,
             t: r.t,
             fill: self.fill_of(r).collect(),
             roof: self.roof_of(r).collect(),
@@ -665,6 +694,10 @@ fn check(req: &SpinRequest) -> Result<(), String> {
     }
     if full_rows(req.field, req.height) != 0 {
         return Err("Field should not contain filled rows".to_owned());
+    }
+    // T-spins are judged once for both fields.
+    if req.movement.mirror_for(Piece::T).is_some() {
+        return Err(format!("The mirror check needs left-right symmetric T kicks ('{}')", req.movement.rotation_system().name()));
     }
     Ok(())
 }
@@ -1046,13 +1079,13 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         remaining = remove(remaining, p.piece);
     }
     let lines = rows.count_ones();
-    let make = |mark, scaffold: &[Placed], roof: Vec<Placed>, order: Vec<Placed>, kind, name| {
+    let make = |side, mark, scaffold: &[Placed], roof: Vec<Placed>, order: Vec<Placed>, kind, name| {
         let all = scaffold.iter().chain(&roof).fold(filled, |g, p| g | mask_of(p)) | t_mask;
         let mut pieces = fill.clone();
         pieces.extend_from_slice(scaffold);
-        SpinSolution { mark, t: *t, fill: pieces, roof, order, kind, name, lines, holes: holes_after(all, rows | extra, height), cleared: rows | extra }
+        SpinSolution { mark, side, t: *t, fill: pieces, roof, order, kind, name, lines, holes: holes_after(all, rows | extra, height), cleared: rows | extra }
     };
-    let unbuildable = || make(Mark::Unbuildable, &[], Vec::new(), Vec::new(), TSpin::None, TSpinName::Regular);
+    let unbuildable = || make(Side::Both, Mark::Unbuildable, &[], Vec::new(), Vec::new(), TSpin::None, TSpinName::Regular);
 
     // solution-finder adds corner (wall) pieces after the scaffold stage, so a fill piece that
     // only a split wall piece holds up can never be stacked: that wall piece needs a row the
@@ -1099,8 +1132,6 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
     for (scaffold, stack) in variants {
         // The build check runs only once a T-spin (with or without a roof) needs its answer:
         // most variants never get that far.
-        let mut order: Option<Option<Vec<Placed>>> = None;
-        let mut order_of = |builder: &mut Builder| order.get_or_insert_with(|| build_order(s, builder, &stack)).clone();
         let mut left = remaining;
         for p in &scaffold {
             left = remove(left, p.piece);
@@ -1110,8 +1141,9 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
         let t_now = visible(t, height, extra);
         let (kind, name) = t_spin(builder, req.movement, &cols, &t_now, height);
         if kind != TSpin::None {
-            let order = order_of(builder);
-            out.push(make(if order.is_none() { Mark::Unbuildable } else { Mark::Spin }, &scaffold, Vec::new(), order.unwrap_or_default(), kind, name));
+            for (side, order) in build_orders(s, builder, &stack) {
+                out.push(make(side, if order.is_none() { Mark::Unbuildable } else { Mark::Spin }, &scaffold, Vec::new(), order.unwrap_or_default(), kind, name));
+            }
             continue;
         }
         if !Movement::on_ground(&cols, &t_now) {
@@ -1133,30 +1165,38 @@ fn classify_inner(s: &Search, builder: &mut Builder, t: &Placement, rows: u16, e
             // The roofs found do not depend on whether they are checked for a build order (a
             // T-spin ends the search either way), so the check runs on the roofs found. The
             // first-solution search stops at the first roof kept, so it checks as it goes.
-            let (broken, roofs) = if s.first {
-                let broken = order_of(builder).is_none();
-                (broken, search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, sources, !broken))
-            } else {
-                let roofs = search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, sources, false);
-                if roofs.is_empty() {
+            if s.first {
+                let broken = build_order(s, builder, &stack).is_none();
+                for (roof, order, kind, name) in search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, sources, !broken) {
+                    out.push(make(Side::Both, if broken { Mark::Unbuildable } else { Mark::Spin }, &scaffold, roof, order, kind, name));
+                }
+                continue;
+            }
+            let roofs = search_roof(s, builder, t, base, rows, extra, &done, left, max_roof, forbidden, sources, false);
+            if roofs.is_empty() {
+                continue;
+            }
+            // Which fields the pieces below the roof cannot be stacked on: every roof found is
+            // listed as unbuildable there, whether or not its own pieces can be.
+            let below = build_orders(s, builder, &stack);
+            let broken_on = |side: Side| below.iter().any(|(b, order)| order.is_none() && (*b == Side::Both || *b == side));
+            let (on_field, on_mirror) = (broken_on(Side::Field), broken_on(Side::Mirror));
+            for (roof, _, kind, name) in roofs {
+                if on_field && on_mirror {
+                    out.push(make(Side::Both, Mark::Unbuildable, &scaffold, roof, Vec::new(), kind, name));
                     continue;
                 }
-                let broken = order_of(builder).is_none();
-                if broken {
-                    (broken, roofs)
-                } else {
-                    let roofs = roofs
-                        .into_iter()
-                        .filter_map(|(roof, _, kind, name)| {
-                            let all: Vec<Placed> = done.iter().chain(&roof).copied().collect();
-                            build_order(s, builder, &all).map(|order| (roof, order, kind, name))
-                        })
-                        .collect();
-                    (broken, roofs)
+                let all: Vec<Placed> = done.iter().chain(&roof).copied().collect();
+                let found = build_orders(s, builder, &all);
+                let whole = found.len() == 1 && on_field == on_mirror;
+                let sides: &[(Side, bool)] = if whole { &[(Side::Both, on_field)] } else { &[(Side::Field, on_field), (Side::Mirror, on_mirror)] };
+                for &(side, broken) in sides {
+                    if broken {
+                        out.push(make(side, Mark::Unbuildable, &scaffold, roof.clone(), Vec::new(), kind, name));
+                    } else if let Some(order) = found.iter().find(|(f, _)| *f == Side::Both || *f == side).and_then(|(_, order)| order.clone()) {
+                        out.push(make(side, Mark::Spin, &scaffold, roof.clone(), order, kind, name));
+                    }
                 }
-            };
-            for (roof, order, kind, name) in roofs {
-                out.push(make(if broken { Mark::Unbuildable } else { Mark::Spin }, &scaffold, roof, order, kind, name));
             }
         }
         // A set whose T cannot spin in even with roofs is not a solution (solution-finder never lists it).
@@ -1263,14 +1303,28 @@ fn loose_possible(s: &Search, builder: &mut Builder, cols: &Columns, t: &Placeme
     m.tspin_possible_in_loose_map(cols, t, &loose)
 }
 
-fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placed]) -> Option<Vec<Placed>> {
+type Order = Option<Vec<Placed>>;
+
+fn build_order(s: &Search, builder: &mut Builder, pieces: &[Placed]) -> Order {
+    build_orders(s, builder, pieces).swap_remove(0).1
+}
+
+/// A build order on the field and, when the request asks for it and it is another one, on its
+/// mirror image (the first-solution search only looks at the field).
+fn build_orders(s: &Search, builder: &mut Builder, pieces: &[Placed]) -> Vec<(Side, Order)> {
     if pieces.is_empty() {
-        return Some(Vec::new());
+        return vec![(Side::Both, Some(Vec::new()))];
     }
     let packs: Vec<PackPiece> = pieces.iter().map(|p| pack_piece(p, s.req.height)).collect();
     let refs: Vec<&PackPiece> = packs.iter().collect();
     let ctx = BuildContext { field: &s.field_def, movement: s.req.movement, sequences: &s.any_order, use_hold: false, line_clear: true };
-    builder.find_order(&ctx, &refs).map(|o| o.iter().map(|&i| pieces[i as usize]).collect())
+    let placed = |order: Vec<u8>| order.iter().map(|&i| pieces[i as usize]).collect();
+    let (order, image) = builder.find_order_mirrored(&ctx, &refs);
+    if s.first || order == image {
+        vec![(Side::Both, order.map(placed))]
+    } else {
+        vec![(Side::Field, order.map(placed)), (Side::Mirror, image.map(placed))]
+    }
 }
 
 /// Every set of extra pieces that holds up the floating pieces, found like solution-finder's
@@ -1756,6 +1810,80 @@ mod tests {
             let short = run_first(&req, budget).unwrap();
             assert!(short.steps <= budget);
             assert!(short.solution == full.solution || (short.solution.is_none() && short.exhausted), "{budget}");
+        }
+    }
+
+    /// With the mirror check, the solutions of the field and of its mirror image are exactly those
+    /// of two separate runs, although SRS builds some on one of them only, and every build order
+    /// can be stacked on the fields it is listed for.
+    #[test]
+    fn mirror_check_gives_both_fields() {
+        let grid = |rows: [&str; 2]| rows.iter().rev().enumerate().flat_map(|(y, r)| r.chars().enumerate().filter(|c| c.1 == 'X').map(move |(x, _)| bit(x, y))).fold(0, |a, b| a | b);
+        let plain = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let checked = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap().with_mirror_check();
+        let solve = |rows: [&str; 2], pieces: &str, movement: &Movement| {
+            let req = SpinRequest {
+                field: grid(rows),
+                height: 5,
+                fill_bottom: 0,
+                fill_top: 3,
+                required_lines: 2,
+                pieces: pieces.chars().fold(PieceCounter::EMPTY, |c, p| c.add(Piece::from_char(p).unwrap())),
+                search_roof: true,
+                max_roof: None,
+                movement,
+            };
+            run(&req).unwrap()
+        };
+        // Cells instead of positions: a mirrored shape can have its axis on another cell.
+        type Key = (Mark, Vec<(Piece, Vec<(i8, i8)>)>, u32, u32);
+        let key = |s: &SpinSolution, flip: bool| -> Key {
+            let mut pieces: Vec<_> = s
+                .operations()
+                .iter()
+                .map(|p| {
+                    let mut cells = p.cells().map(|(x, y)| (if flip { WIDTH as i8 - 1 - x } else { x }, y)).to_vec();
+                    cells.sort_unstable();
+                    (if flip { p.piece.mirrored() } else { p.piece }, cells)
+                })
+                .collect();
+            pieces.sort();
+            (s.mark, pieces, s.lines, s.holes)
+        };
+        let keys = |list: &SpinSolutions, skip: Side, flip: bool| {
+            let mut out: Vec<Key> = list.iter().filter(|s| s.side != skip).map(|s| key(&s, flip)).collect();
+            out.sort();
+            out
+        };
+        // Every piece before the T locks at its place (up to the first cleared line).
+        let stacks = |s: &SpinSolution, mut filled: Grid, flip: bool| {
+            let cell = |&(x, y): &(i8, i8)| bit(if flip { WIDTH - 1 - x as usize } else { x as usize }, y as usize);
+            s.order.iter().all(|p| {
+                if full_rows(filled, 5) != 0 {
+                    return true;
+                }
+                let mask = p.cells().iter().fold(0, |m, c| m | cell(c));
+                let piece = if flip { p.piece.mirrored() } else { p.piece };
+                let locked = plain.locked_placements(&Columns::from_grid(filled, 5, 0), piece, 5);
+                filled |= mask;
+                locked.iter().any(|q| q.cells().iter().fold(0, |m, &(x, y)| m | bit(x as usize, y as usize)) == mask)
+            })
+        };
+        for (rows, pieces) in [(["__XX__X___", "__X___X_X_"], "TILJSOO"), (["__XX____XX", "__X______X"], "TIILJSO")] {
+            let flipped = rows.map(|r| r.chars().rev().collect::<String>());
+            let mirrored: String = pieces.chars().map(|c| Piece::from_char(c).unwrap().mirrored().name()).collect();
+            let both = solve(rows, pieces, &checked);
+            let field = solve(rows, pieces, &plain);
+            let mirror = solve([&flipped[0], &flipped[1]], &mirrored, &plain);
+            assert!(field.iter().chain(mirror.iter()).all(|s| s.side == Side::Both));
+            assert!(both.iter().any(|s| s.side != Side::Both));
+            assert!(keys(&both, Side::Mirror, false) == keys(&field, Side::Mirror, false), "field {rows:?}");
+            assert!(keys(&both, Side::Field, false) == keys(&mirror, Side::Mirror, true), "mirror image of {rows:?}");
+            let (here, there) = (grid(rows), grid([&flipped[0], &flipped[1]]));
+            for s in both.iter() {
+                assert!(s.side == Side::Mirror || stacks(&s, here, false), "{s:?}");
+                assert!(s.side == Side::Field || stacks(&s, there, true), "{s:?}");
+            }
         }
     }
 }

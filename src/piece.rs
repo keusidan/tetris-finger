@@ -30,6 +30,17 @@ impl Piece {
         Piece::ALL[index]
     }
 
+    /// The piece seen in a mirror (left and right swapped).
+    pub const fn mirrored(self) -> Piece {
+        match self {
+            Piece::L => Piece::J,
+            Piece::J => Piece::L,
+            Piece::S => Piece::Z,
+            Piece::Z => Piece::S,
+            other => other,
+        }
+    }
+
     pub const fn name(self) -> char {
         match self {
             Piece::T => 'T',
@@ -102,6 +113,15 @@ impl Rotation {
     #[inline]
     pub const fn ccw(self) -> Rotation {
         Rotation::from_index(self.index() + 3)
+    }
+
+    /// The rotation seen in a mirror (left and right swapped).
+    pub const fn mirrored(self) -> Rotation {
+        match self {
+            Rotation::Right => Rotation::Left,
+            Rotation::Left => Rotation::Right,
+            other => other,
+        }
     }
 
     #[inline]

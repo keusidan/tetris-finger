@@ -92,6 +92,15 @@ pub struct Movement {
     max_kick_y: i32,
     /// `[piece][rotation]` -> placements with the same blocks: (rotation, dx, dy)
     equivalents: [[Vec<(Rotation, i8, i8)>; 4]; 7],
+    /// See [`Movement::with_mirror_check`].
+    mirror: Option<Box<MirrorCheck>>,
+}
+
+struct MirrorCheck {
+    /// Movement on this field that matches the movement on the field's mirror image.
+    movement: Movement,
+    /// Pieces that move differently with it.
+    pieces: [bool; 7],
 }
 
 impl Movement {
@@ -113,7 +122,30 @@ impl Movement {
                 base.equivalents().map(|e| (e.rotation, e.x, e.y)).collect()
             })
         });
-        Ok(Movement { system, drop, directions, max_kick_y, equivalents })
+        Ok(Movement { system, drop, directions, max_kick_y, equivalents, mirror: None })
+    }
+
+    /// Let build order searches notice when the answer on the field's mirror image differs
+    /// ([`crate::buildup::Builder::mirror_differs`]). Kicks are not always left-right symmetric:
+    /// SRS tries the I kicks of the two turns in a different order.
+    pub fn with_mirror_check(mut self) -> Movement {
+        let system = self.system.mirrored();
+        let pieces = std::array::from_fn(|p| !self.system.same_kicks(&system, Piece::from_index(p), &self.directions));
+        let movement = Movement::new(system, self.drop).expect("the same limits hold for the mirrored kicks");
+        self.mirror = Some(Box::new(MirrorCheck { movement, pieces }));
+        self
+    }
+
+    /// With [`Movement::with_mirror_check`]: movement on this field that matches the movement on
+    /// the field's mirror image.
+    pub fn mirror(&self) -> Option<&Movement> {
+        self.mirror.as_ref().map(|m| &m.movement)
+    }
+
+    /// [`Movement::mirror`] when `piece` moves differently with it.
+    #[inline]
+    pub fn mirror_for(&self, piece: Piece) -> Option<&Movement> {
+        self.mirror.as_ref().filter(|m| m.pieces[piece.index()]).map(|m| &m.movement)
     }
 
     pub fn drop_type(&self) -> DropType {
@@ -771,5 +803,69 @@ mod tests {
         assert!(!check_with(&rows, i, RotationSystem::tetrio_srs(), DropType::Softdrop180));
         assert!(check_with(&rows, i, RotationSystem::srs_plus(), DropType::Softdrop180));
         assert!(check_with(&rows, i, RotationSystem::srs_plus(), DropType::Softdrop));
+    }
+
+    /// 6-row fields with random blocks, from a fixed generator.
+    fn random_fields() -> Vec<Vec<String>> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        (0..400)
+            .map(|k| (0..6).map(|_| (0..WIDTH).map(|_| if next() % 100 < 35 + k % 30 { 'X' } else { '_' }).collect()).collect())
+            .collect()
+    }
+
+    /// Moving with the mirrored kicks on a field is moving with the real kicks on its mirror image,
+    /// and with 90 degree turns only the I moves differently in SRS (nothing in SRS+).
+    #[test]
+    fn mirrored_kicks_match_the_mirror_image() {
+        use DropType::{Softdrop, Softdrop180};
+        let cases = [
+            (RotationSystem::srs(), Softdrop, "I"),
+            (RotationSystem::tetrio_srs(), Softdrop, "I"),
+            (RotationSystem::srs_plus(), Softdrop, ""),
+            (RotationSystem::jstris180(), Softdrop180, "I"),
+            (RotationSystem::tetrio_srs(), Softdrop180, "TILJSZ"),
+        ];
+        for (system, drop, asymmetric) in cases {
+            let twice = system.mirrored().mirrored();
+            assert!(Piece::ALL.iter().all(|&p| twice.same_kicks(&system, p, &Direction::ALL)));
+            let m = Movement::new(system, drop).unwrap().with_mirror_check();
+            let image = m.mirror().unwrap();
+            let mut differing = 0;
+            for rows in random_fields() {
+                let flipped: Vec<String> = rows.iter().map(|r| r.chars().rev().collect()).collect();
+                let (c, h) = cols(&rows.iter().map(String::as_str).collect::<Vec<_>>());
+                let (cf, _) = cols(&flipped.iter().map(String::as_str).collect::<Vec<_>>());
+                let cells = |list: Vec<Placement>, flip: bool| -> Vec<Vec<(i8, i8)>> {
+                    let mut out: Vec<Vec<(i8, i8)>> = list
+                        .iter()
+                        .map(|p| {
+                            let mut v = p.cells().map(|(x, y)| (if flip { WIDTH as i8 - 1 - x } else { x }, y)).to_vec();
+                            v.sort_unstable();
+                            v
+                        })
+                        .collect();
+                    out.sort_unstable();
+                    out
+                };
+                for piece in Piece::ALL {
+                    let here = cells(m.locked_placements(&c, piece, h), false);
+                    let there = cells(m.locked_placements(&cf, piece.mirrored(), h), true);
+                    assert_eq!(cells(image.locked_placements(&c, piece, h), false), there, "{piece} {rows:?}");
+                    if m.mirror_for(piece).is_none() {
+                        assert_eq!(here, there, "{piece} {rows:?}");
+                    }
+                    differing += (here != there) as usize;
+                }
+            }
+            let found: String = Piece::ALL.iter().filter(|&&p| m.mirror_for(p).is_some()).map(|p| p.name()).collect();
+            assert_eq!(found, asymmetric);
+            assert_eq!(differing > 0, !asymmetric.is_empty());
+        }
     }
 }

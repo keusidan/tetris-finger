@@ -4,7 +4,7 @@
 //! same coordinate convention as solution-finder, so `kick = offset[from] - offset[to]`.
 //! Custom tables can be loaded from solution-finder's `.properties` kick files.
 
-use crate::piece::{Piece, Rotation};
+use crate::piece::{Piece, Rotation, shape};
 use std::fmt;
 
 pub const MAX_KICKS: usize = 8;
@@ -133,6 +133,43 @@ impl RotationSystem {
             .flat_map(|list| list.as_slice().iter().map(|&(_, y)| y.abs()))
             .max()
             .unwrap_or(0)
+    }
+
+    /// The rotation system seen in a mirror: pieces move with it on a field exactly as the mirror
+    /// pieces move with `self` on the mirror image of the field.
+    pub fn mirrored(&self) -> RotationSystem {
+        let mut table = [[[KickList::default(); 3]; 4]; 7];
+        for piece in Piece::ALL {
+            for from in Rotation::ALL {
+                for direction in Direction::ALL {
+                    let to = direction.apply(from);
+                    let image = match direction {
+                        Direction::Cw => Direction::Ccw,
+                        Direction::Ccw => Direction::Cw,
+                        Direction::Flip => Direction::Flip,
+                    };
+                    let list = self.kick_list(piece.mirrored(), from.mirrored(), image);
+                    // A shape and its mirror image may have their axes on different cells: the axis
+                    // at x = 0, y = 0 is the image's at (ax, ay), and (x, y) after the turn comes
+                    // from the image's (tx - x, y - ty).
+                    let (s, si) = (shape(piece, from), shape(piece.mirrored(), from.mirrored()));
+                    let (e, ei) = (shape(piece, to), shape(piece.mirrored(), to.mirrored()));
+                    let (ax, ay) = (-s.max_x - si.min_x, s.min_y - si.min_y);
+                    let (tx, ty) = (-ei.max_x - e.min_x, ei.min_y - e.min_y);
+                    let mut out = *list;
+                    for k in &mut out.offsets[..list.len as usize] {
+                        *k = (tx - (ax + k.0), ay + k.1 + ty);
+                    }
+                    table[piece.index()][from.index()][direction as usize] = out;
+                }
+            }
+        }
+        RotationSystem { name: format!("{} (mirrored)", self.name), table }
+    }
+
+    /// Are the kicks of `piece` for turns in `directions` the same in `other`?
+    pub fn same_kicks(&self, other: &RotationSystem, piece: Piece, directions: &[Direction]) -> bool {
+        Rotation::ALL.iter().all(|&from| directions.iter().all(|&d| self.kick_list(piece, from, d) == other.kick_list(piece, from, d)))
     }
 
     /// Standard SRS (no 180 rotation).

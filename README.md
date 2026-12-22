@@ -150,6 +150,10 @@ tetris-finger nextbag -i fumens.txt -K tetrio-srs -d softdrop180
   * `--order default|priority|sorted`（`-or`）: `default` は探索順、`priority` は solution-finder の解の優先度
     （MINI でない → ホールが少ない → T が低い → T 以外で消すラインが少ない → ミノ数が少ない）の昇順、`sorted` はミノ名順です。
     `priority` の順序は、solution-finder の CSV で 4 ケース（既定・`T,I,L,J,S` の `-c 1`・`-r no`・別地形）の優先度の並びが完全に一致することを確認しました
+  * `--mirror-check`（`-mc`、`-fo csv` 専用）: 1 回の探索で、盤面と、その左右反転（ミノも反転）の両方の解を求めます。
+    CSV の末尾に `side` 列を足し、`both`（両方で成立）/ `field`（元の盤面だけ）/ `mirror`（反転した盤面だけ）を書きます。
+    座標はどの行も元の盤面のものです。SRS の I のキックは左右で試す順が違うため、両者の解は完全には一致しません。
+    積む順だけが違う解は `field` と `mirror` の 2 行に分かれます。T のキックが左右対称でないキックファイルでは使えません
   * HTML の見出しと並びは solution-finder と同じ規則にしました（`Double [Regular]` / `[FIN]` / `[ISO]` / `[NEO]` / `[MINI]`、
     消去ライン数・形の優先度の降順）。以前は ISO と NEO の判定が solution-finder と違っていたため（例: ISO 30 件 vs 8 件、NEO が MINI 表示）、これを直しました。
     見出しの名前と件数が Java と一致することを 4 ケースで、節の中の並び（`-or priority`）も同じ 4 ケースで確認しました
