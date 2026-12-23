@@ -342,12 +342,6 @@ impl SeqDfa {
             }
             i += 1;
         }
-        // Children always have larger ids than their parents (BFS order), so count backwards.
-        let mut count = vec![0u64; next.len()];
-        for s in (0..next.len()).rev() {
-            let c: u64 = next[s].iter().filter(|&&t| t != NO_STATE).map(|&t| count[t as usize]).sum();
-            count[s] = if next[s].iter().all(|&t| t == NO_STATE) { 1 } else { c };
-        }
         // With duplicates: per pattern, product of falling factorials, truncated at the limit.
         let mut dup = 0u64;
         for pattern in &sequences.patterns {
@@ -362,7 +356,43 @@ impl SeqDfa {
             }
             dup = dup.saturating_add(total);
         }
-        SeqDfa { next, count, count_with_duplicates: dup }
+        SeqDfa { count_with_duplicates: dup, ..Self::from_transitions(next) }
+    }
+
+    /// An automaton from its transitions; every state must come after the states that lead to it.
+    pub fn from_transitions(next: Vec<[u32; 7]>) -> SeqDfa {
+        // Children always have larger ids than their parents (BFS order), so count backwards.
+        let mut count = vec![0u64; next.len()];
+        for s in (0..next.len()).rev() {
+            let c: u64 = next[s].iter().filter(|&&t| t != NO_STATE).map(|&t| count[t as usize]).sum();
+            count[s] = if next[s].iter().all(|&t| t == NO_STATE) { 1 } else { c };
+        }
+        SeqDfa { count_with_duplicates: count[0], next, count }
+    }
+
+    /// The sequences whose bit is set, in order, as piece indexes.
+    pub fn for_each_sequence(&self, bits: &crate::percent::Bits, mut f: impl FnMut(&[u8])) {
+        fn walk(dfa: &SeqDfa, bits: &crate::percent::Bits, state: u32, mut at: u64, seq: &mut Vec<u8>, f: &mut impl FnMut(&[u8])) {
+            if dfa.is_leaf(state) {
+                if bits.get(at) {
+                    f(seq);
+                }
+                return;
+            }
+            for (p, &t) in dfa.next[state as usize].iter().enumerate() {
+                if t == NO_STATE {
+                    continue;
+                }
+                let n = dfa.count[t as usize];
+                if bits.any_in(at, n) {
+                    seq.push(p as u8);
+                    walk(dfa, bits, t, at, seq, f);
+                    seq.pop();
+                }
+                at += n;
+            }
+        }
+        walk(self, bits, 0, 0, &mut Vec::new(), &mut f);
     }
 
     pub fn is_leaf(&self, state: u32) -> bool {

@@ -325,6 +325,34 @@ impl Bits {
         }
     }
 
+    /// Some bit in `start..start + len` is set (stops at the first one).
+    pub fn any_in(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let (a, b) = ((start / 64) as usize, ((start + len - 1) / 64) as usize);
+        let first = u64::MAX << (start % 64);
+        let last = u64::MAX >> (63 - (start + len - 1) % 64);
+        if a == b {
+            return self.words[a] & first & last != 0;
+        }
+        self.words[a] & first != 0 || self.words[a + 1..b].iter().any(|&w| w != 0) || self.words[b] & last != 0
+    }
+
+    /// Calls `f` with every set bit in `from..to`, in order.
+    pub fn for_each_in(&self, from: u64, to: u64, mut f: impl FnMut(u64)) {
+        for i in from / 64..to.div_ceil(64) {
+            let mut w = self.words[i as usize];
+            while w != 0 {
+                let at = i * 64 + w.trailing_zeros() as u64;
+                w &= w - 1;
+                if at >= from && at < to {
+                    f(at);
+                }
+            }
+        }
+    }
+
     /// Every bit in `start..start + len` is set (stops at the first clear bit).
     pub fn range_full(&self, start: u64, len: u64) -> bool {
         let end = start + len;
@@ -459,6 +487,17 @@ pub fn evaluate_serial(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits
     success
 }
 
+/// Like [`evaluate_serial`] for the sequences that start with `prefix` only; the bits are those of
+/// the leaves below it.
+pub fn evaluate_prefix(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool, prefix: &[u8]) -> Bits {
+    let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
+    let mut bits = Bits::zeros(eval.prefix_count(0, prefix));
+    if graph.start != NONE && graph.full != NONE {
+        eval.solve_into(graph.start, NO_HOLD, 0, prefix, &mut bits, 0);
+    }
+    bits
+}
+
 /// Successful sequences (bitset over the automaton's leaves) for reaching `graph.full`.
 pub fn evaluate(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits {
     let total = dfa.count[0];
@@ -490,10 +529,7 @@ pub fn evaluate(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits {
         .into_par_iter()
         .with_max_len(1)
         .map(|prefix| {
-            let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
-            let len = eval.prefix_count(0, &prefix);
-            let mut bits = Bits::zeros(len);
-            eval.solve_into(graph.start, NO_HOLD, 0, &prefix, &mut bits, 0);
+            let bits = evaluate_prefix(graph, dfa, use_hold, &prefix);
             (prefix, bits)
         })
         .collect();

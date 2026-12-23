@@ -280,6 +280,34 @@ pub fn open_output(path: &Path) -> Result<Box<dyn std::io::Write>, String> {
     Ok(Box::new(std::io::BufWriter::new(file)))
 }
 
+/// Writes one entry per item, made in parallel (`per_task` items at a time) and written in order.
+pub fn write_rows<T: Copy + Sync>(
+    pool: &rayon::ThreadPool,
+    out: &mut dyn Write,
+    items: &[T],
+    per_task: usize,
+    row: impl Fn(&mut Vec<u8>, T) -> std::io::Result<()> + Sync,
+) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    // Only one part is in memory at a time.
+    for part in items.chunks(per_task * pool.current_num_threads() * 8) {
+        let blocks: Vec<std::io::Result<Vec<u8>>> = pool.install(|| {
+            part.par_chunks(per_task)
+                .with_max_len(1)
+                .map(|items| {
+                    let mut text = Vec::new();
+                    items.iter().try_for_each(|&i| row(&mut text, i))?;
+                    Ok(text)
+                })
+                .collect()
+        });
+        for block in blocks {
+            out.write_all(&block?)?;
+        }
+    }
+    Ok(())
+}
+
 /// `base` with its extension replaced by `ext` (`output/x.html` + `csv` → `output/x.csv`).
 pub fn with_extension(base: &str, ext: &str) -> PathBuf {
     if base == "-" {

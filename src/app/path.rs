@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 use super::common::*;
+use rayon::prelude::*;
+use std::io::Write;
 use tetris_finger::colorfield::{EMPTY, color_piece};
 use tetris_finger::field::WIDTH;
 use tetris_finger::fumen;
@@ -114,7 +116,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let pool = thread_pool(&opts)?;
     let lut = load_lut(&opts, &field, &mut log)?;
     let csv_info = matches!(csv, Some(k) if k != super::path_csv::Key::None);
-    let request = PathRequest { field: &field, patterns: patterns.clone(), use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: layer >= 2 || html, specified_only, track_specified: html, track_csv: csv_info, counts_only: layer < 2 };
+    let request = PathRequest { field: &field, patterns: patterns.clone(), use_hold: hold, movement: &movement, lut: lut.as_ref(), track_sequences: (layer >= 2 && !csv_info) || html, specified_only, track_specified: html, track_csv: csv_info, counts_only: true, cover_sets: layer >= 2 && !csv_info };
     let mut result = match pool.install(|| path::run(&request)) {
         Ok(r) => r,
         Err(e) => {
@@ -133,20 +135,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 reserved.iter().all(|&(x, y, p)| cells.contains(&(p, x, y)))
             })
             .collect();
-        let mut it = keep.iter();
-        result.solutions.retain(|_| *it.next().unwrap());
-        for list in [&mut result.covered, &mut result.specified] {
+        fn filter<T>(list: &mut Vec<T>, keep: &[bool]) {
             if !list.is_empty() {
                 let mut it = keep.iter();
                 list.retain(|_| *it.next().unwrap());
             }
         }
-        for list in [&mut result.covered_counts, &mut result.specified_counts] {
-            if !list.is_empty() {
-                let mut it = keep.iter();
-                list.retain(|_| *it.next().unwrap());
-            }
-        }
+        filter(&mut result.solutions, &keep);
+        filter(&mut result.stacks, &keep);
+        filter(&mut result.cover_sets, &keep);
+        filter(&mut result.covered_counts, &keep);
+        filter(&mut result.specified_counts, &keep);
     }
 
     log.out("# Initialize / System");
@@ -167,22 +166,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // One file (`<name>.csv`) whatever the layer.
         let out = if output_base == "-" { PathBuf::from("-") } else { with_extension(&named_base(&output_base), "csv") };
         log.out(format!("Found path = {}", result.solutions.len()));
-        let text = match key {
-            c::Key::Solution => c::solution_csv(&base, &field, &result, split),
-            c::Key::Pattern => {
-                let (text, success, all) = c::pattern_csv(&base, &field, &result, &patterns, hold, split);
-                log.out("");
-                log.out("perfect clear percent");
-                log.out(format!("  -> success = {:.2}% ({success}/{all})", 100.0 * success as f64 / all as f64));
-                text
+        let source = c::Source { base: &base, field: &field, result: &result, patterns: &patterns, use_hold: hold, split, pool: &pool };
+        let mut file = open_output(&out)?;
+        let written = (|| -> std::io::Result<()> {
+            match key {
+                c::Key::Solution => source.write_solutions(&mut file)?,
+                c::Key::Pattern => {
+                    let (success, all) = source.write_patterns(&mut file)?;
+                    log.out("");
+                    log.out("perfect clear percent");
+                    log.out(format!("  -> success = {:.2}% ({success}/{all})", 100.0 * success as f64 / all as f64));
+                }
+                _ => {
+                    let combinations = source.write_uses(&mut file)?;
+                    log.out(format!("Found piece combinations = {combinations}"));
+                }
             }
-            _ => {
-                let (text, combinations) = c::use_csv(&base, &field, &result, &patterns, split);
-                log.out(format!("Found piece combinations = {combinations}"));
-                text
-            }
-        };
-        write_output(&out, &text)?;
+            file.flush()
+        })();
+        written.map_err(|e| format!("Failed to output file {}: {e}", out.display()))?;
         log.out(format!("  -> {}", out.display()));
     } else {
         let ext = if csv.is_some() { "csv" } else if html { "html" } else { "txt" };
@@ -193,17 +195,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if csv.is_some() {
                 super::path_csv::operations_csv(indexes.iter().map(|&i| result.solutions[i].clone()))
             } else if html {
-                html_page(&base, &field, &result, indexes)
+                pool.install(|| html_page(&base, &field, &result, indexes))
             } else {
                 // One fumen per solution: the field, then one page per piece in build order
                 // (pieces lock and lines clear between pages, like the game).
-                let mut text = String::new();
-                for &i in indexes {
-                    let pages = fumen::pages_from_ops(&base, &result.solutions[i].operations, "");
-                    text.push_str(&fumen::encode(&pages));
-                    text.push('\n');
-                }
-                text
+                let line = |&i: &usize| fumen::encode(&fumen::pages_from_ops(&base, &result.solutions[i].operations, "")) + "\n";
+                pool.install(|| indexes.par_iter().map(line).collect::<Vec<_>>()).concat()
             }
         };
         let all: Vec<usize> = (0..result.solutions.len()).collect();
@@ -215,7 +212,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         log.out(format!("Found path [unique] = {}", result.solutions.len()));
         log.out(format!("  -> {}", unique_path.display()));
         if layer >= 2 {
-            let keep = path::select_minimal(&result.covered);
+            let keep = path::select_minimal_sets(&result.cover_sets);
             let minimal_path = path_for("minimal");
             write_output(&minimal_path, &text_of(&keep))?;
             log.out(format!("Found path [minimal] = {}", keep.len()));
@@ -249,7 +246,7 @@ fn html_page(base: &tetris_finger::colorfield::ColorField, field: &tetris_finger
         order: (bool, usize, Vec<(usize, usize)>),
     }
     let mut items: Vec<Item> = indexes
-        .iter()
+        .par_iter()
         .map(|&i| {
             let solution = &result.solutions[i];
             let counter = shown[i];
