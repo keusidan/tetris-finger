@@ -85,6 +85,7 @@ impl ReachMap {
     }
 }
 
+#[derive(Clone)]
 pub struct Movement {
     system: RotationSystem,
     drop: DropType,
@@ -96,6 +97,7 @@ pub struct Movement {
     mirror: Option<Box<MirrorCheck>>,
 }
 
+#[derive(Clone)]
 struct MirrorCheck {
     /// Movement on this field that matches the movement on the field's mirror image.
     movement: Movement,
@@ -283,6 +285,21 @@ impl Movement {
         if self.hard_only(piece) {
             return Self::harddrop_map(cols, piece, height);
         }
+        // Fields up to about 7 rows fit in one word.
+        if (height + Self::sky(self.max_kick_y)) * WIDTH <= 128 {
+            self.reach_map_packed(cols, piece, height, all_kicks)
+        } else {
+            self.reach_map_columns(cols, piece, height, all_kicks)
+        }
+    }
+
+    /// Rows tracked above the field; anything higher is in empty sky and reachable anyway.
+    fn sky(max_kick_y: i32) -> usize {
+        3 + max_kick_y as usize
+    }
+
+    /// The search with one word per column.
+    fn reach_map_columns(&self, cols: &Columns, piece: Piece, height: usize, all_kicks: bool) -> ReachMap {
         let height = height as i32;
         // Track positions up to `band_top`; anything higher is in empty sky and reachable anyway.
         let band_top = height + 2 + self.max_kick_y;
@@ -364,6 +381,107 @@ impl Movement {
                 if grew {
                     dirty[t] = true;
                 }
+            }
+        }
+        reach
+    }
+
+    /// The same search with every column in one word: column `x`, row `y` at bit `x * h + y`.
+    fn reach_map_packed(&self, cols: &Columns, piece: Piece, height: usize, all_kicks: bool) -> ReachMap {
+        let h = (height + Self::sky(self.max_kick_y)) as u32;
+        let column: u128 = (1 << h) - 1;
+        let floor = (0..WIDTH as u32).fold(0u128, |m, x| m | 1 << (x * h));
+        let area = floor * column;
+        let rows_from = |row: u32| -> u128 { if row >= h { 0 } else { floor * (column & !((1 << row) - 1)) } };
+        // Move everything by (dx, dy); what leaves the tracked rows or the walls is dropped.
+        let shift = |bits: u128, dx: i32, dy: i32| -> u128 {
+            let kept = if dy >= 0 { bits & !rows_from(h - dy as u32) } else { bits & rows_from(-dy as u32) };
+            let by = dx * h as i32 + dy;
+            (if by >= 0 { kept << by } else { kept >> -by }) & area
+        };
+        let empty = (0..WIDTH).fold(0u128, |m, x| m | (!cols.0[x] as u128 & column) << (x as u32 * h));
+        let mut free = [0u128; 4];
+        let mut pos = [0u128; 4];
+        for rotation in Rotation::ALL {
+            let r = rotation.index();
+            let s = shape(piece, rotation);
+            free[r] = s.cells.iter().fold(area, |fits, &(dx, dy)| {
+                let (dx, dy) = (dx as i32, dy as i32);
+                let mut cell_empty = shift(empty, -dx, -dy);
+                if dy > 0 {
+                    // The cell is above the tracked rows: empty sky, but only between the walls.
+                    let inside = match dx {
+                        0 => area,
+                        1.. => area >> (dx as u32 * h),
+                        _ => area & !((1 << (-dx as u32 * h)) - 1),
+                    };
+                    cell_empty |= rows_from(h - dy as u32) & inside;
+                }
+                fits & cell_empty
+            });
+            // Seed: every position whose blocks are all above the clear line.
+            pos[r] = free[r] & rows_from((height as i32 - s.min_y as i32).max(0) as u32);
+        }
+
+        // Falling must not cross from one column into the top of the next.
+        let below_top = !(floor << (h - 1));
+        let mut dirty = [true; 4];
+        while let Some(r) = dirty.iter().position(|&d| d) {
+            dirty[r] = false;
+            // Soft drop and shift left/right until nothing changes (Kogge-Stone fills).
+            let mut reached = pos[r];
+            loop {
+                let before = reached;
+                let (mut path, mut step) = (free[r] & below_top, 1);
+                while step < h {
+                    reached |= path & (reached >> step);
+                    path &= path >> step;
+                    step *= 2;
+                }
+                let (mut up, mut up_path) = (reached, free[r]);
+                let (mut down, mut down_path) = (reached, free[r]);
+                let mut step = h;
+                while step < WIDTH as u32 * h {
+                    up |= up_path & (up << step);
+                    up_path &= up_path << step;
+                    down |= down_path & (down >> step);
+                    down_path &= down_path >> step;
+                    step *= 2;
+                }
+                reached = up | down;
+                if reached == before {
+                    break;
+                }
+            }
+            pos[r] = reached;
+
+            // Rotate: the first kick that fits is taken, later kicks are not tried.
+            let rotation = Rotation::from_index(r);
+            for &direction in &self.directions {
+                let t = direction.apply(rotation).index();
+                let mut rest = reached;
+                let mut landed = 0;
+                for &(kx, ky) in self.system.kicks(piece, rotation, direction) {
+                    let moved = shift(rest, kx as i32, ky as i32) & free[t];
+                    landed |= moved;
+                    if !all_kicks {
+                        rest &= !shift(moved, -(kx as i32), -(ky as i32));
+                        if rest == 0 {
+                            break;
+                        }
+                    }
+                }
+                if landed & !pos[t] != 0 {
+                    pos[t] |= landed;
+                    dirty[t] = true;
+                }
+            }
+        }
+
+        let mut reach = ReachMap::default();
+        for r in 0..4 {
+            for x in 0..WIDTH {
+                reach.pos[r][x] = ((pos[r] >> (x as u32 * h)) & column) as u32;
             }
         }
         reach
@@ -817,6 +935,38 @@ mod tests {
         (0..400)
             .map(|k| (0..6).map(|_| (0..WIDTH).map(|_| if next() % 100 < 35 + k % 30 { 'X' } else { '_' }).collect()).collect())
             .collect()
+    }
+
+    /// The one-word search and the column search give the same map.
+    #[test]
+    fn packed_search_equals_column_search() {
+        use DropType::{Softdrop, Softdrop180};
+        let cases = [
+            (RotationSystem::srs(), Softdrop),
+            (RotationSystem::srs_plus(), Softdrop),
+            (RotationSystem::tetrio_srs(), Softdrop),
+            (RotationSystem::tetrio_srs(), Softdrop180),
+            (RotationSystem::jstris180(), Softdrop180),
+        ];
+        for (system, drop) in cases {
+            let m = Movement::new(system, drop).unwrap();
+            let mut compared = 0;
+            for (i, rows) in random_fields().iter().enumerate() {
+                let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+                let (c, height) = cols(&rows[i % 6..]);
+                if (height + Movement::sky(m.max_kick_y)) * WIDTH > 128 {
+                    continue;
+                }
+                for piece in Piece::ALL {
+                    for all_kicks in [false, true] {
+                        let expected = m.reach_map_columns(&c, piece, height, all_kicks);
+                        assert_eq!(m.reach_map_packed(&c, piece, height, all_kicks), expected, "{piece:?} {all_kicks} {rows:?}");
+                        compared += 1;
+                    }
+                }
+            }
+            assert!(compared > 3000);
+        }
     }
 
     /// Moving with the mirrored kicks on a field is moving with the real kicks on its mirror image,
