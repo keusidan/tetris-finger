@@ -21,6 +21,7 @@
 
 use crate::buildup::{BuildContext, Builder};
 use crate::field::FieldDef;
+use crate::mirror::{Half, MirrorPairs};
 use crate::pack::{PackPiece, Packer};
 use crate::pattern::{ALL_PIECES, CounterFilter, Element, Pattern, PieceCounter, Sequences};
 use crate::piece::Piece;
@@ -76,16 +77,28 @@ impl Lut {
         let ctx = BuildContext { field: &field, movement: &movement, sequences: &sequences, use_hold: false, line_clear: true };
 
         let tasks = packer.split(&counters, rayon::current_num_threads() * 64);
+        // The empty field and "any pieces" are symmetric, so one of every mirrored pair is searched.
+        let pairs = MirrorPairs::new(&packer, &movement, &counters).ok_or("The placements are not symmetric")?;
+        let ctx = BuildContext { movement: &pairs.movement, ..ctx };
         let mut sets: Vec<Vec<u16>> = tasks
             .par_iter()
+            .with_max_len(1)
             .map_init(Builder::new, |builder, task| {
                 let mut found: Vec<Vec<u16>> = Vec::new();
+                let (mut own, mut image) = (Vec::new(), Vec::new());
+                let narrow = |set: &[u32]| -> Vec<u16> { set.iter().map(|&i| i as u16).collect() };
                 packer.search(task, &counters, &mut |chosen| {
+                    let half = pairs.half(chosen, &mut own, &mut image);
+                    if half == Half::Skip {
+                        return;
+                    }
                     let refs: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                    if builder.find_order(&ctx, &refs).is_some() {
-                        let mut set: Vec<u16> = chosen.iter().map(|&i| i as u16).collect();
-                        set.sort_unstable();
-                        found.push(set);
+                    let (order, image_order) = builder.find_order_mirrored(&ctx, &refs);
+                    if order.is_some() {
+                        found.push(narrow(&own));
+                    }
+                    if half == Half::Pair && image_order.is_some() {
+                        found.push(narrow(&image));
                     }
                 });
                 found

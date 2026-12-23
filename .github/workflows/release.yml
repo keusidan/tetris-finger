@@ -70,7 +70,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: 4linepc.lut.gz
-          key: lut-4line-${{ hashFiles('src/lut.rs', 'src/pack.rs', 'src/buildup.rs', 'src/reach.rs', 'src/kicks.rs', 'src/piece.rs', 'src/field.rs', 'src/pattern.rs') }}
+          key: lut-4line-${{ hashFiles('src/lut.rs', 'src/pack.rs', 'src/mirror.rs', 'src/buildup.rs', 'src/reach.rs', 'src/kicks.rs', 'src/piece.rs', 'src/field.rs', 'src/pattern.rs') }}
       - name: Build LUT
         if: steps.cache.outputs.cache-hit != 'true'
         run: ./target/release/tetris-finger lut build -o 4linepc.lut.gz
