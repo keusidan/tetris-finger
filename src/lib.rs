@@ -11,6 +11,7 @@
 //! * [`pcexist`] — does a perfect clear exist, for many piece supplies on one field at once
 //! * [`path`] — the `path` command
 //! * [`lut`] — precomputed 4-line perfect-clear table
+//! * [`mirror`] — one of every mirrored pair of piece sets on a symmetric field
 //! * [`spin`] — the `spin` command (T-spin setups with scaffolds and roofs)
 
 // Grid code indexes rows and columns by coordinate on purpose.
@@ -23,6 +24,7 @@ pub mod field;
 pub mod fumen;
 pub mod kicks;
 pub mod lut;
+pub mod mirror;
 pub mod nextbag;
 pub mod pack;
 pub mod path;

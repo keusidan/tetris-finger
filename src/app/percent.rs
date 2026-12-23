@@ -60,6 +60,9 @@ fn java_order_failures(patterns: &[Pattern], result: &PercentResult, limit: usiz
     if patterns.iter().map(super::seq::sequence_count).sum::<u128>() > JAVA_ORDER_LIMIT {
         return None;
     }
+    if result.succeeded() == result.total() {
+        return Some(Vec::new());
+    }
     let pop = result.pop_count;
     let mut seen: FxHashSet<u64> = FxHashSet::default();
     let mut entries: Vec<(u64, Vec<Piece>)> = Vec::new();

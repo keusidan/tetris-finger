@@ -12,6 +12,7 @@
 use crate::buildup::{BuildContext, Builder};
 use crate::field::{FieldDef, Grid, area_mask};
 use crate::lut::Lut;
+use crate::mirror::{Half, MirrorPairs, mirror_grid};
 use crate::pack::{PackPiece, Packer};
 use crate::path::piece_counts;
 use crate::pattern::{CounterFilter, NO_STATE, Pattern, SeqDfa, Sequences};
@@ -20,6 +21,7 @@ use crate::reach::Movement;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const NONE: u32 = u32::MAX;
@@ -64,38 +66,49 @@ impl StackGraph {
 
     /// Build the graph for perfect clears of `field` using piece multisets allowed by `counters`.
     pub fn build(field: &FieldDef, movement: &Movement, counters: &CounterFilter, lut: Option<&Lut>) -> Result<StackGraph, String> {
+        Self::build_with(field, movement, counters, lut, true)
+    }
+
+    /// `use_mirror`: on a symmetric field, check one of every mirrored pair of piece sets.
+    fn build_with(field: &FieldDef, movement: &Movement, counters: &CounterFilter, lut: Option<&Lut>, use_mirror: bool) -> Result<StackGraph, String> {
         let packer = Packer::new(field);
         let dummy = Sequences::new(Vec::new(), 0);
         let ctx = BuildContext { field, movement, sequences: &dummy, use_hold: false, line_clear: true };
         let need = field.empty_cells() as usize / 4;
         let lut = lut.filter(|l| l.pieces == need && l.applies(field, movement));
-        let (piece_sets, edges) = if let Some(lut) = lut {
+        // One list per thread, kept across tasks: merging lists later repeats the work of every task.
+        let sets: Vec<Mutex<EdgeSet>> = (0..rayon::current_num_threads()).map(|_| Mutex::new(EdgeSet::new())).collect();
+        let own_set = || sets[rayon::current_thread_index().unwrap_or(0)].lock().expect("no worker panicked");
+        let refs = |set: &[u32]| -> Vec<&PackPiece> { set.iter().map(|&i| &packer.pieces[i as usize]).collect() };
+        if let Some(lut) = lut {
             lut.check_packer(&packer)?;
-            lut.sets(counters)
-                .fold(
-                    || (Builder::new(), EdgeSet::new()),
-                    |(mut builder, mut part), set| {
-                        let pieces: Vec<&PackPiece> = set.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                        part.add_set(&mut builder, &ctx, &pieces);
-                        (builder, part)
-                    },
-                )
-                .map(|(_, part)| part.finish())
-                .reduce(|| (0, Vec::new()), merge_parts)
+            lut.sets(counters).for_each_init(Builder::new, |builder, set| {
+                let pieces: Vec<&PackPiece> = set.iter().map(|&i| &packer.pieces[i as usize]).collect();
+                own_set().add_set(builder, &ctx, &pieces);
+            });
         } else {
             let tasks = packer.split(counters, rayon::current_num_threads() * 32);
-            tasks
-                .par_iter()
-                .map_init(Builder::new, |builder, task| {
-                    let mut part = EdgeSet::new();
-                    packer.search(task, counters, &mut |chosen| {
-                        let pieces: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
-                        part.add_set(builder, &ctx, &pieces);
-                    });
-                    part.finish()
-                })
-                .reduce(|| (0, Vec::new()), merge_parts)
-        };
+            let pairs = if use_mirror { MirrorPairs::new(&packer, movement, counters) } else { None };
+            tasks.par_iter().with_max_len(1).for_each_init(Builder::new, |builder, task| {
+                let mut part = own_set();
+                let (mut own, mut image) = (Vec::new(), Vec::new());
+                packer.search(task, counters, &mut |chosen| {
+                    let Some(pairs) = &pairs else {
+                        part.add_set(builder, &ctx, &refs(chosen));
+                        return;
+                    };
+                    let ctx = BuildContext { movement: &pairs.movement, ..ctx };
+                    match pairs.half(chosen, &mut own, &mut image) {
+                        Half::Skip => {}
+                        Half::Single => part.add_set(builder, &ctx, &refs(chosen)),
+                        Half::Pair => part.add_pair(builder, &ctx, &refs(chosen), &refs(&image)),
+                    }
+                });
+            });
+        }
+        let parts: Vec<(usize, Vec<Edge>)> = sets.into_par_iter().map(|set| set.into_inner().expect("no worker panicked").finish()).collect();
+        let piece_sets = parts.iter().map(|(sets, _)| sets).sum();
+        let edges = merge_sorted(parts.into_iter().map(|(_, edges)| edges).collect());
         Ok(Self::from_sorted_edges(field, piece_sets, edges))
     }
 
@@ -130,17 +143,19 @@ impl StackGraph {
 
         let mut graph = StackGraph { grids, offsets: Vec::new(), targets: Vec::with_capacity(edges.len()), start: 0, full: 0, piece_sets };
         let mut offsets = vec![0u32; graph.grids.len() * 8 + 1];
-        for &(a, _) in &edges {
-            offsets[graph.node(a & GRID_MASK) as usize * 8 + (a >> PIECE_SHIFT) as usize + 1] += 1;
+        let ids: Vec<(u32, u32)> =
+            edges.par_iter().map(|&(a, b)| (graph.node(a & GRID_MASK) * 8 + (a >> PIECE_SHIFT) as u32, graph.node(b))).collect();
+        for &(a, _) in &ids {
+            offsets[a as usize + 1] += 1;
         }
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
         let mut targets = vec![0u32; edges.len()];
         let mut fill = offsets.clone();
-        for &(a, b) in &edges {
-            let slot = &mut fill[graph.node(a & GRID_MASK) as usize * 8 + (a >> PIECE_SHIFT) as usize];
-            targets[*slot as usize] = graph.node(b);
+        for &(a, b) in &ids {
+            let slot = &mut fill[a as usize];
+            targets[*slot as usize] = b;
             *slot += 1;
         }
         graph.offsets = offsets;
@@ -168,20 +183,59 @@ struct EdgeSet {
     piece_sets: usize,
     edges: Vec<Edge>,
     limit: usize,
+    /// The last edge seen in each slot: neighbouring piece sets repeat most of their edges.
+    recent: Vec<Edge>,
 }
 
 impl EdgeSet {
     const START: usize = 1 << 20;
+    const RECENT: usize = 1 << 16;
 
     fn new() -> EdgeSet {
-        EdgeSet { piece_sets: 0, edges: Vec::new(), limit: Self::START }
+        EdgeSet { piece_sets: 0, edges: Vec::new(), limit: Self::START, recent: Vec::new() }
+    }
+
+    fn push(&mut self, e: Edge) {
+        if self.recent.is_empty() {
+            self.recent = vec![(Grid::MAX, 0); Self::RECENT];
+        }
+        let mix = (e.0 as u64 ^ (e.0 >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (e.1 as u64 ^ (e.1 >> 64) as u64);
+        let slot = &mut self.recent[(mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & (Self::RECENT - 1)];
+        if *slot != e {
+            *slot = e;
+            self.edges.push(e);
+        }
     }
 
     fn add_set(&mut self, builder: &mut Builder, ctx: &BuildContext, pieces: &[&PackPiece]) {
-        let edges = &mut self.edges;
-        if builder.stack_graph(ctx, pieces, &mut |from, p, to| edges.push(edge(from, p.piece as u8, to))) {
+        if builder.stack_graph(ctx, pieces, &mut |from, p, to| self.push(edge(from, p.piece as u8, to))) {
             self.piece_sets += 1;
         }
+        self.shrink();
+    }
+
+    /// `pieces` and their mirror image on a symmetric field.
+    fn add_pair(&mut self, builder: &mut Builder, ctx: &BuildContext, pieces: &[&PackPiece], image: &[&PackPiece]) {
+        let mut found: Vec<Edge> = Vec::new();
+        let stackable = builder.stack_graph(ctx, pieces, &mut |from, p, to| found.push(edge(from, p.piece as u8, to)));
+        self.piece_sets += stackable as usize;
+        for &e in &found {
+            self.push(e);
+        }
+        if builder.mirror_differs() {
+            self.add_set(builder, ctx, image);
+            return;
+        }
+        self.piece_sets += stackable as usize;
+        let height = ctx.field.height;
+        for (a, b) in found {
+            let piece = Piece::from_index((a >> PIECE_SHIFT) as usize).mirrored();
+            self.push(edge(mirror_grid(a & GRID_MASK, height), piece as u8, mirror_grid(b, height)));
+        }
+        self.shrink();
+    }
+
+    fn shrink(&mut self) {
         if self.edges.len() > self.limit {
             self.edges.sort_unstable();
             self.edges.dedup();
@@ -197,38 +251,16 @@ impl EdgeSet {
     }
 }
 
-/// Merge two sorted, duplicate-free edge lists.
-fn merge_parts((sa, a): (usize, Vec<Edge>), (sb, b): (usize, Vec<Edge>)) -> (usize, Vec<Edge>) {
-    if a.is_empty() {
-        return (sa + sb, b);
+/// Sorted lists as one sorted list without repeats.
+fn merge_sorted(lists: Vec<Vec<Edge>>) -> Vec<Edge> {
+    let mut lists = lists.into_iter();
+    let mut edges = lists.next().unwrap_or_default();
+    for list in lists {
+        edges.extend_from_slice(&list);
     }
-    if b.is_empty() {
-        return (sa + sb, a);
-    }
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    drop((a, b));
-    out.shrink_to_fit();
-    (sa + sb, out)
+    edges.par_sort_unstable();
+    edges.dedup();
+    edges
 }
 
 /// A fixed-length bitset.
@@ -456,6 +488,7 @@ pub fn evaluate(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits {
     }
     let parts: Vec<(Vec<u8>, Bits)> = prefixes
         .into_par_iter()
+        .with_max_len(1)
         .map(|prefix| {
             let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
             let len = eval.prefix_count(0, &prefix);
@@ -560,4 +593,32 @@ pub fn run(request: &PercentRequest) -> Result<PercentResult, String> {
         fields: graph.grids.len(),
         search_time: start.elapsed(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kicks::RotationSystem;
+    use crate::pattern::parse_patterns;
+    use crate::reach::DropType;
+
+    /// Checking one of every mirrored pair of piece sets finds the same moves as checking all.
+    #[test]
+    fn mirrored_pairs_give_the_whole_graph() {
+        let row = 0b11_0000_0011u128;
+        let field = FieldDef { height: 4, grid: (0..4).fold(0, |g, y| g | row << (y * 10)) };
+        for system in [RotationSystem::srs(), RotationSystem::srs_plus()] {
+            let movement = Movement::new(system, DropType::Softdrop).unwrap();
+            let counters = |p: &str| CounterFilter::new(Sequences::new(parse_patterns([p]).unwrap(), 7).maximal_counters());
+            let packer = Packer::new(&field);
+            assert!(MirrorPairs::new(&packer, &movement, &counters("*p7")).is_some());
+            assert!(MirrorPairs::new(&packer, &movement, &counters("[TIJOSZ]p6")).is_none());
+            for pattern in ["*p7", "[LJSZ]p4,*p3"] {
+                let [half, all] = [true, false].map(|m| StackGraph::build_with(&field, &movement, &counters(pattern), None, m).unwrap());
+                assert!(all.piece_sets > 100);
+                assert_eq!((half.piece_sets, half.start, half.full), (all.piece_sets, all.start, all.full));
+                assert!(half.grids == all.grids && half.offsets == all.offsets && half.targets == all.targets);
+            }
+        }
+    }
 }

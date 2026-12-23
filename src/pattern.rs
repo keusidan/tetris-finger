@@ -475,6 +475,22 @@ impl CounterFilter {
         self.maximal.iter().map(|c| c.total() as u32).max().unwrap_or(0)
     }
 
+    /// Does mirroring every piece (L and J, S and Z swapped) keep the allowed multisets?
+    /// May say no for a list that holds multisets inside other ones.
+    pub fn is_symmetric(&self) -> bool {
+        let sorted = |mirrored: bool| {
+            let mut list: Vec<u64> = self
+                .maximal
+                .iter()
+                .map(|c| if mirrored { Piece::ALL.iter().fold(0, |m, &p| m | (c.get(p) as u64) << (p.mirrored().index() * 8)) } else { c.0 })
+                .collect();
+            list.sort_unstable();
+            list.dedup();
+            list
+        };
+        sorted(false) == sorted(true)
+    }
+
     /// Largest count of each piece over all allowed multisets.
     #[inline]
     pub fn max_counts(&self) -> &[u8; 7] {
