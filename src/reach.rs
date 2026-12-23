@@ -80,9 +80,22 @@ pub struct ReachMap {
 
 impl ReachMap {
     #[inline]
-    fn contains_exact(&self, rotation: Rotation, x: i32, y: i32) -> bool {
+    pub(crate) fn contains_exact(&self, rotation: Rotation, x: i32, y: i32) -> bool {
         (0..WIDTH as i32).contains(&x) && (0..32).contains(&y) && self.pos[rotation.index()][x as usize] & (1 << y) != 0
     }
+}
+
+/// A position a last rotation into a T slot can come from ([`Movement::tspin_sources`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TSpinSource {
+    pub rotation: Rotation,
+    pub x: i32,
+    pub y: i32,
+    /// Its cells besides the T's own: all must be empty.
+    pub cells: Vec<(i32, i32)>,
+    /// For each earlier kick that nothing blocks yet: its cells besides the T's and the source's.
+    /// One of them must be filled, or that kick would win.
+    pub earlier: Vec<Vec<(i32, i32)>>,
 }
 
 #[derive(Clone)]
@@ -622,14 +635,13 @@ impl Movement {
         })
     }
 
-    /// The kick sources a last rotation into `placement` can come from, each as its cells
-    /// besides the T's own (all must be empty), given cells that stay filled whatever else is
-    /// placed (`known`). Every T-spin, mini and named ones included, ends with one of these
-    /// rotations; none are left when no rotation can end there. A source is dropped when it
-    /// hits a known cell, or when an earlier kick of the same rotation lands only on cells
-    /// that must be empty anyway (the T's and the source's), as that kick would win. Corners
-    /// are not checked.
-    pub fn tspin_sources(&self, placement: &Placement, known: impl Fn(i32, i32) -> bool) -> Vec<Vec<(i32, i32)>> {
+    /// The kick sources a last rotation into `placement` can come from, given cells that stay
+    /// filled whatever else is placed (`known`). Every T-spin, mini and named ones included, ends
+    /// with one of these rotations; none are left when no rotation can end there. A source is
+    /// dropped when it hits a known cell, or when an earlier kick of the same rotation lands only
+    /// on cells that must be empty anyway (the T's and the source's), as that kick would win.
+    /// Corners are not checked.
+    pub fn tspin_sources(&self, placement: &Placement, known: impl Fn(i32, i32) -> bool) -> Vec<TSpinSource> {
         let mut sources = Vec::new();
         if placement.piece != Piece::T || self.hard_only(Piece::T) {
             return sources;
@@ -646,13 +658,18 @@ impl Movement {
                     if source.iter().any(|&(cx, cy)| known(cx, cy)) {
                         continue;
                     }
-                    let free = |c: &(i32, i32)| {
-                        (0..WIDTH as i32).contains(&c.0) && (0..32).contains(&c.1) && (t_cells.contains(c) || source.contains(c))
-                    };
-                    if kicks[..k].iter().any(|&(ex, ey)| cells_at(placement.rotation, sx + ex as i32, sy + ey as i32).iter().all(free)) {
+                    // Earlier kicks that are not blocked for good, as the cells one of which has to be filled.
+                    let earlier: Vec<Vec<(i32, i32)>> = kicks[..k]
+                        .iter()
+                        .map(|&(ex, ey)| cells_at(placement.rotation, sx + ex as i32, sy + ey as i32))
+                        .filter(|cells| cells.iter().all(|&(cx, cy)| (0..WIDTH as i32).contains(&cx) && (0..32).contains(&cy) && !known(cx, cy)))
+                        .map(|cells| cells.into_iter().filter(|c| !t_cells.contains(c) && !source.contains(c)).collect())
+                        .collect();
+                    if earlier.iter().any(|cells| cells.is_empty()) {
                         continue;
                     }
-                    sources.push(source.into_iter().filter(|c| !t_cells.contains(c)).collect());
+                    let cells = source.into_iter().filter(|c| !t_cells.contains(c)).collect();
+                    sources.push(TSpinSource { rotation: from, x: sx, y: sy, cells, earlier });
                 }
             }
         }
@@ -791,9 +808,8 @@ mod tests {
         let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
         let sources = |t: Placement| {
             let cells = t.cells();
-            let mut all = m.tspin_sources(&t, |x, y| {
-                !(0..WIDTH as i32).contains(&x) || y < 0 || ((0..3).contains(&y) && !cells.contains(&(x as i8, y as i8)))
-            });
+            let known = |x: i32, y: i32| !(0..WIDTH as i32).contains(&x) || y < 0 || ((0..3).contains(&y) && !cells.contains(&(x as i8, y as i8)));
+            let mut all: Vec<Vec<(i32, i32)>> = m.tspin_sources(&t, known).into_iter().map(|s| s.cells).collect();
             for s in &mut all {
                 s.sort_unstable();
             }
@@ -809,7 +825,7 @@ mod tests {
     }
 
     /// On random boards, a T-spin (of any kind: mini, FIN, ISO, NEO) never happens while every source that
-    /// `tspin_sources` gives has a filled cell. Known cells: the rows the T completes.
+    /// `tspin_sources` gives has a filled cell or an earlier kick that nothing blocks. Known cells: the rows the T completes.
     #[test]
     fn tspin_sources_never_rule_out_a_tspin() {
         for system in [RotationSystem::srs(), RotationSystem::tetrio_srs(), RotationSystem::jstris180()] {
@@ -850,7 +866,9 @@ mod tests {
                 let known = |x: i32, y: i32| {
                     !(0..WIDTH as i32).contains(&x) || y < 0 || (full.contains(&(y as i8)) && !cells.contains(&(x as i8, y as i8)))
                 };
-                let blocked = m.tspin_sources(&t, known).iter().all(|s| s.iter().any(|&(x, y)| c.is_filled(x, y)));
+                let blocked = m.tspin_sources(&t, known).iter().all(|s| {
+                            s.cells.iter().any(|&(x, y)| c.is_filled(x, y)) || s.earlier.iter().any(|e| !e.iter().any(|&(x, y)| c.is_filled(x, y)))
+                        });
                 let kind = m.tspin_named(&c, &t, 8, &mut None);
                 let spin = kind.0 != TSpin::None;
                 assert!(!(blocked && spin), "ruled out a T-spin {kind:?}: t {t:?} grid {grid:x}");

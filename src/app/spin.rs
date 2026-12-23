@@ -1,6 +1,7 @@
 //! `spin`: piece sets that complete a T-spin on the field.
 
 use super::common::*;
+use rayon::prelude::*;
 use std::io::Write;
 use tetris_finger::colorfield::{ColorField, EMPTY, piece_color};
 use tetris_finger::field::{Grid, WIDTH};
@@ -47,6 +48,31 @@ fn kind_name(s: &SpinSolution) -> &'static str {
         3 => "Triple",
         _ => "Zero",
     }
+}
+
+/// Writes one entry per solution, made in parallel and written in order.
+fn write_lines(
+    pool: &rayon::ThreadPool,
+    out: &mut dyn Write,
+    solutions: &[usize],
+    line: impl Fn(&mut Vec<u8>, usize) -> std::io::Result<()> + Sync,
+) -> std::io::Result<()> {
+    // Only one part is in memory at a time.
+    for part in solutions.chunks(1 << 17) {
+        let blocks: Vec<std::io::Result<Vec<u8>>> = pool.install(|| {
+            part.par_chunks(1 << 10)
+                .map(|ids| {
+                    let mut text = Vec::new();
+                    ids.iter().try_for_each(|&i| line(&mut text, i))?;
+                    Ok(text)
+                })
+                .collect()
+        });
+        for block in blocks {
+            out.write_all(&block?)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -250,7 +276,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
         let mut w = open_output(&out)?;
         w.write_all("テト譜,有効マーク,使用ミノ,使用ミノ数,T-Spinライン数,MINI,名前,トータルクリアライン数,hole,t-rotate,t-x,t-y,t-deleted-linekey\n".as_bytes()).map_err(fail)?;
-        for &i in &solutions {
+        write_lines(&pool, &mut w, &solutions, |w, i| {
             let s = &all.get(i);
             let rotate = match s.t.rotation {
                 tetris_finger::piece::Rotation::Spawn => "0",
@@ -285,8 +311,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 s.t.x,
                 s.t.y
             )
-            .map_err(fail)?;
-        }
+        })
+        .map_err(fail)?;
         w.flush().map_err(fail)?;
     } else if format == "csv" {
         let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
@@ -294,7 +320,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut w = open_output(&out)?;
         let side_header = if mirror_check { ",side" } else { "" };
         writeln!(w, "fumen,mark,use,num-pieces,tspin-lines,mini,name,total-clear,hole,roof,t-rotate,t-x,t-y{side_header}").map_err(fail)?;
-        for &i in &solutions {
+        write_lines(&pool, &mut w, &solutions, |w, i| {
             let s = &all.get(i);
             let used: String = std::iter::once(&s.t).chain(s.fill.iter().map(|p| &p.base)).chain(s.roof.iter().map(|p| &p.base)).map(|p| p.piece.name()).collect();
             writeln!(
@@ -314,8 +340,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 s.t.y,
                 if mirror_check { format!(",{}", s.side.name()) } else { String::new() }
             )
-            .map_err(fail)?;
-        }
+        })
+        .map_err(fail)?;
         w.flush().map_err(fail)?;
     } else {
         let mut html = String::from(
@@ -361,18 +387,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let groups: Vec<(String, Vec<usize>)> = groups.into_iter().map(|(_, t, v)| (t, v)).collect();
         for (key, group) in &groups {
             html.push_str(&format!("<section><h2>{key} ({})</h2><ul>\n", group.len()));
-            for &i in group {
+            let mut items: Vec<u8> = Vec::new();
+            write_lines(&pool, &mut items, group, |w, i| {
                 let s = &all.get(i);
-                html.push_str(&format!(
-                    "<li>[{}] <a href=\"{}\" target=\"_blank\">{}</a> [clear={}, hole={}, piece={}]</li>\n",
+                writeln!(
+                    w,
+                    "<li>[{}] <a href=\"{}\" target=\"_blank\">{}</a> [clear={}, hole={}, piece={}]</li>",
                     s.mark.symbol(),
                     link(s),
                     pieces_label(s),
                     s.cleared.count_ones(),
                     s.holes,
                     s.piece_count()
-                ));
-            }
+                )
+            })
+            .and_then(|()| std::str::from_utf8(&items).map(|items| html.push_str(items)).map_err(std::io::Error::other))
+            .map_err(|e| format!("Cannot make the HTML: {e}"))?;
             html.push_str("</ul></section>\n");
         }
         html.push_str("</body></html>\n");
