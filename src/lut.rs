@@ -168,8 +168,7 @@ impl Lut {
         }
         let file = std::fs::File::create(path).map_err(|e| format!("Cannot write {path}: {e}"))?;
         let result = if path.ends_with(".gz") {
-            let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::best());
-            enc.write_all(&bytes).and_then(|_| enc.finish().map(|_| ()))
+            write_gzip(file, &bytes, 1 << 22)
         } else {
             let mut file = file;
             file.write_all(&bytes)
@@ -212,9 +211,62 @@ impl Lut {
     }
 }
 
+/// One gzip member whose parts are compressed in parallel: every part but the last ends on a byte
+/// boundary without ending the stream, so the parts can follow each other.
+fn write_gzip(mut file: impl Write, bytes: &[u8], part_size: usize) -> std::io::Result<()> {
+    let parts: Vec<&[u8]> = if bytes.is_empty() { vec![bytes] } else { bytes.chunks(part_size).collect() };
+    let last = parts.len() - 1;
+    let packed: Vec<(Vec<u8>, flate2::Crc)> = parts
+        .par_iter()
+        .enumerate()
+        .with_max_len(1)
+        .map(|(i, part)| {
+            let mut crc = flate2::Crc::new();
+            crc.update(part);
+            let end = if i == last { flate2::FlushCompress::Finish } else { flate2::FlushCompress::Sync };
+            // Room for data that does not get smaller, so that one call takes all of it.
+            let mut out = Vec::with_capacity(part.len() + part.len() / 1000 + 1024);
+            let mut state = flate2::Compress::new(flate2::Compression::best(), false);
+            state.compress_vec(part, &mut out, end)?;
+            if state.total_in() != part.len() as u64 {
+                return Err(std::io::Error::other("the data was not compressed whole"));
+            }
+            Ok((out, crc))
+        })
+        .collect::<std::io::Result<_>>()?;
+    // No name and no time; "best compression", unknown system.
+    file.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2, 255])?;
+    let mut crc = flate2::Crc::new();
+    for (part, own) in &packed {
+        file.write_all(part)?;
+        crc.combine(own);
+    }
+    file.write_all(&crc.sum().to_le_bytes())?;
+    file.write_all(&crc.amount().to_le_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any number of parts reads back as one stream.
+    #[test]
+    fn gzip_parts_follow_each_other() {
+        let mut x = 1u32;
+        let bytes: Vec<u8> = (0..300_000)
+            .map(|i| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i / 1000 % 2 == 0 { (x >> 29) as u8 } else { 0 }
+            })
+            .collect();
+        for (len, part) in [(0, 10), (1, 10), (1000, 1000), (1001, 1000), (300_000, 70_000), (300_000, 1 << 22)] {
+            let mut file = Vec::new();
+            write_gzip(&mut file, &bytes[..len], part).unwrap();
+            let mut back = Vec::new();
+            flate2::read::GzDecoder::new(&file[..]).read_to_end(&mut back).unwrap();
+            assert!(back == bytes[..len], "{len} {part}");
+        }
+    }
 
     #[test]
     fn two_line_table_roundtrip() {

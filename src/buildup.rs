@@ -6,7 +6,7 @@
 //!   given subset has been placed — the movement flood fill runs once per entry;
 //! * states already known to fail.
 
-use crate::field::{Columns, FieldDef, Grid, full_rows};
+use crate::field::{Columns, FieldDef, Grid, ROW, WIDTH, full_rows};
 use crate::pack::PackPiece;
 use crate::pattern::{SeqState, Sequences};
 use crate::piece::{Piece, Placement};
@@ -180,6 +180,9 @@ impl Builder {
             line_clear: ctx.line_clear,
             movement: ctx.movement as *const Movement as usize,
         });
+        if ctx.line_clear && some_piece_floats(ctx.field, pieces) {
+            self.completable.set(0, 0);
+        }
     }
 
     /// Returns a build order (indices into `pieces`) if one exists.
@@ -530,6 +533,44 @@ impl Builder {
     }
 }
 
+/// Is there a piece with nothing to rest on when its turn comes, whatever the order? Most sets that
+/// cannot be stacked have one, and it takes a few bit operations to see.
+///
+/// A piece split by rows that must be cleared first comes after every piece in those rows. The
+/// pieces that come after a piece cannot hold it up, and a row they (or the piece itself) have cells
+/// in is still there when it is placed. Below the other rows the search goes on, as they may be gone.
+fn some_piece_floats(field: &FieldDef, pieces: &[&PackPiece]) -> bool {
+    if pieces.iter().all(|p| p.need == 0) {
+        return false;
+    }
+    let all = pieces.iter().fold(field.grid, |g, p| g | p.mask);
+    pieces.iter().any(|p| {
+        // Rows with cells of the piece or of pieces after it, and those pieces' cells.
+        let mut rows = p.using;
+        let mut later = p.mask;
+        loop {
+            let before = rows;
+            for q in pieces.iter().filter(|q| q.need & before != 0) {
+                rows |= q.using;
+                later |= q.mask;
+            }
+            if rows == before {
+                break;
+            }
+        }
+        let may_go = (0..field.height).filter(|&y| rows & 1 << y == 0).fold(0, |m, y| m | ROW << (y * WIDTH));
+        let holds = all & !later;
+        let mut cells = p.mask;
+        while cells != 0 {
+            if cells & ROW != 0 || (cells >> WIDTH) & holds != 0 {
+                return false;
+            }
+            cells = (cells >> WIDTH) & may_go;
+        }
+        true
+    })
+}
+
 /// Where the piece is in the visible field once `cleared` rows are gone.
 #[inline]
 pub fn current_placement(p: &PackPiece, cleared: u16) -> Placement {
@@ -550,4 +591,43 @@ pub fn operations(field: &FieldDef, pieces: &[&PackPiece], order: &[u8]) -> Vec<
             placement
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::Packer;
+    use crate::pattern::{ALL_PIECES, CounterFilter, Element, Pattern, PieceCounter};
+    use crate::reach::DropType;
+
+    /// The quick test never rejects a set that can be stacked, and rejects most of the others.
+    #[test]
+    fn floating_sets_cannot_be_stacked() {
+        let movement = Movement::new(crate::kicks::RotationSystem::srs(), DropType::Softdrop).unwrap();
+        for rows in [["____XXXXXX"; 4], ["_____XXXXX"; 4], ["X______XXX", "X_____XXXX", "______XXXX", "___XXXXXXX"]] {
+            let field = FieldDef::parse_text(&format!("4\n{}", rows.join("\n")), None).unwrap();
+            let n = field.empty_cells() as usize / 4;
+            let packer = Packer::new(&field);
+            let any = Pattern { source: String::new(), elements: vec![Element { set: ALL_PIECES, count: 1 }; n] };
+            let sequences = Sequences::new(vec![any], n);
+            let ctx = BuildContext { field: &field, movement: &movement, sequences: &sequences, use_hold: false, line_clear: true };
+            let all = Piece::ALL.iter().fold(PieceCounter::EMPTY, |c, &p| (0..n).fold(c, |c, _| c.add(p)));
+            let counters = CounterFilter::new(vec![all]);
+            let mut builder = Builder::new();
+            let (mut floating, mut failed) = (0, 0);
+            for task in &packer.split(&counters, 1) {
+                packer.search(task, &counters, &mut |chosen| {
+                    let set: Vec<&PackPiece> = chosen.iter().map(|&i| &packer.pieces[i as usize]).collect();
+                    // Counting orders does not use the quick test.
+                    let stackable = builder.count_orders(&ctx, &set) > 0;
+                    let floats = some_piece_floats(&field, &set);
+                    assert!(!(stackable && floats), "{set:?}");
+                    assert_eq!(builder.find_order(&ctx, &set).is_some(), stackable);
+                    failed += u32::from(!stackable);
+                    floating += u32::from(floats);
+                });
+            }
+            assert!(floating * 3 > failed && failed > 0, "{floating} of {failed}");
+        }
+    }
 }

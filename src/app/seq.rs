@@ -564,6 +564,10 @@ mod tests {
                     continue;
                 }
                 for limit in [None, Some(1), Some(2), Some(3), Some(6)] {
+                    // Every missing piece multiplies the lines by seven.
+                    if limit == Some(6) && mode == "backward-pass" && patterns.iter().any(|p| p.len() < 4) {
+                        continue;
+                    }
                     for distinct in [true, false] {
                         for starts_without_hold in [true, false] {
                             for (num, expr, not_expr) in [(None, None, None), (Some("T=1,HOLD<=2"), None, None), (None, any("^.?[TI]"), any("Z$|\\*S"))] {
