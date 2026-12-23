@@ -676,6 +676,67 @@ impl Movement {
         sources
     }
 
+    /// The cells the T passes through on one way into a T-spin at `placement`, from above the clear
+    /// line to the slot (`None`: there is no way). Blocks added elsewhere never close that way: every
+    /// kick it takes still fits, and the kicks tried before those stay blocked.
+    pub fn tspin_way(&self, cols: &Columns, placement: &Placement, height: usize) -> Option<Vec<(i8, i8)>> {
+        const UNSEEN: u16 = u16::MAX;
+        let sources = self.tspin_sources(placement, |x, y| cols.is_filled(x, y));
+        let is_end = |r: Rotation, x: i32, y: i32| sources.iter().any(|s| s.rotation == r && (s.x, s.y) == (x, y) && s.earlier.is_empty());
+        let top = height as i32 + 2 + self.max_kick_y;
+        let index = |r: Rotation, x: i32, y: i32| (r.index() * WIDTH + x as usize) * 32 + y as usize;
+        let free = Rotation::ALL.map(|r| Self::free_map(cols, Piece::T, r));
+        let fits = |r: Rotation, x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..=top).contains(&y) && free[r.index()][x as usize] >> y & 1 != 0;
+        // Breadth first, so the way is short; `from` holds the position before each one (itself for a start).
+        let mut from = [UNSEEN; 4 * WIDTH * 32];
+        let mut queue: Vec<(Rotation, i32, i32)> = Vec::with_capacity(256);
+        for r in Rotation::ALL {
+            let y = height as i32 - shape(Piece::T, r).min_y as i32;
+            for x in (0..WIDTH as i32).filter(|&x| fits(r, x, y)) {
+                from[index(r, x, y)] = index(r, x, y) as u16;
+                queue.push((r, x, y));
+            }
+        }
+        let mut next = 0;
+        while next < queue.len() {
+            let (r, x, y) = queue[next];
+            next += 1;
+            let here = index(r, x, y);
+            if is_end(r, x, y) {
+                let mut cells: Vec<(i8, i8)> = placement.cells().to_vec();
+                let mut at = here;
+                loop {
+                    let p = Placement { piece: Piece::T, rotation: Rotation::from_index(at / 32 / WIDTH), x: (at / 32 % WIDTH) as i8, y: (at % 32) as i8 };
+                    cells.extend(p.cells());
+                    if from[at] as usize == at {
+                        return Some(cells);
+                    }
+                    at = from[at] as usize;
+                }
+            }
+            let mut visit = |r: Rotation, x: i32, y: i32| {
+                let i = index(r, x, y);
+                if from[i] == UNSEEN {
+                    from[i] = here as u16;
+                    queue.push((r, x, y));
+                }
+            };
+            for (dx, dy) in [(0, -1), (-1, 0), (1, 0)] {
+                if fits(r, x + dx, y + dy) {
+                    visit(r, x + dx, y + dy);
+                }
+            }
+            for &direction in &self.directions {
+                let to = direction.apply(r);
+                let kick = self.system.kicks(Piece::T, r, direction).iter().map(|&(kx, ky)| (x + kx as i32, y + ky as i32)).find(|&(tx, ty)| fits(to, tx, ty));
+                if let Some((tx, ty)) = kick {
+                    visit(to, tx, ty);
+                }
+            }
+        }
+        None
+    }
+
     /// Is `placement` (blocks assumed empty) reachable, using `map` computed lazily?
     pub fn reachable(
         &self,

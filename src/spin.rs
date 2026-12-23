@@ -1867,9 +1867,16 @@ fn search_roof(
     // Every inclusion-minimal roof: a set that works is not extended further (any
     // extra piece would be unnecessary).
     let mut found: Vec<Roofed> = Vec::new();
-    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
     let mut chosen: Vec<u32> = Vec::new();
     let ctx = RoofCtx { s, t, rows, extra, done, candidates: &candidates, slot, k: max_roof, check_build };
+    if !s.first {
+        let mut roofs = RoofSearch { c: &ctx, base: filled, chosen, banned: vec![false; candidates.len()], lists: Vec::new(), found };
+        roofs.run(builder, filled, remaining);
+        #[cfg(test)]
+        tests::same_roofs(&ctx, builder, filled, remaining, &roofs.found);
+        return roofs.found;
+    }
+    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
     roof_dfs(&ctx, builder, filled, remaining, &mut chosen, &mut seen, &mut found);
     found
 }
@@ -1894,6 +1901,193 @@ struct RoofCtx<'a> {
     check_build: bool,
 }
 
+/// The full roof search, led by what is still missing. While a chosen piece rests on nothing, some
+/// other piece of the roof has to hold it up; while the slot is not ready, some piece has to fill a
+/// corner or block an earlier kick. Only pieces that do so are tried, so pieces may float for a
+/// while. Once nothing is missing and the T still cannot get in, a piece may be there just to
+/// guide it, and every supported piece is tried.
+///
+/// Each roof holds at least one of the pieces tried at a step, and it is looked for under the first of
+/// them only: the later ones run without the earlier ones, so no set comes up twice.
+struct RoofSearch<'a, 'b> {
+    c: &'a RoofCtx<'b>,
+    /// Blocks without the roof.
+    base: Grid,
+    chosen: Vec<u32>,
+    /// Candidates tried before in a step above.
+    banned: Vec<bool>,
+    /// One reused list per depth.
+    lists: Vec<Vec<u32>>,
+    found: Vec<Roofed>,
+}
+
+impl RoofSearch<'_, '_> {
+    /// The free cells that would hold up the chosen pieces not standing on the blocks yet (`None`:
+    /// all stand).
+    fn missing_support(&self, filled: Grid) -> Option<Grid> {
+        let mut standing = self.base;
+        let mut open: u32 = (1 << self.chosen.len()) - 1;
+        // Two floating pieces must not count as each other's support.
+        while standing != filled {
+            let before = open;
+            for (i, &p) in self.chosen.iter().enumerate().filter(|(i, _)| before >> i & 1 != 0) {
+                let p = &self.c.candidates[p as usize];
+                if p.on_floor || p.support & standing != 0 {
+                    standing |= p.mask;
+                    open &= !(1 << i);
+                }
+            }
+            if open == before {
+                let under = (0..self.chosen.len()).filter(|i| open >> i & 1 != 0);
+                return Some(under.fold(0, |m, i| m | self.c.candidates[self.chosen[i] as usize].support) & !filled);
+            }
+        }
+        None
+    }
+
+    /// Can the chosen pieces be added one by one, each resting on something, without the T spinning in
+    /// before the last one? (Otherwise a smaller roof does.)
+    fn in_some_order(&self, builder: &mut Builder) -> bool {
+        // Per subset: 0 unknown, 1 no, 2 yes.
+        let mut known = vec![0u8; 1 << self.chosen.len()];
+        self.reachable_subset(builder, (1 << self.chosen.len()) - 1, true, &mut known)
+    }
+
+    fn reachable_subset(&self, builder: &mut Builder, set: usize, last: bool, known: &mut [u8]) -> bool {
+        if set == 0 {
+            return true;
+        }
+        if known[set] == 0 {
+            let c = self.c;
+            let grid = |set: usize| (0..self.chosen.len()).filter(|i| set >> i & 1 != 0).fold(self.base, |g, i| g | c.candidates[self.chosen[i] as usize].mask);
+            let filled = grid(set);
+            let height = c.s.req.height;
+            let spins = !last
+                && c.slot.ready(filled)
+                && t_spin(builder, c.s.req.movement, &Columns::from_grid(filled, height, c.extra), &visible(c.t, height, c.extra), height).0 != TSpin::None;
+            let ok = !spins
+                && (0..self.chosen.len()).filter(|i| set >> i & 1 != 0).any(|i| {
+                    let p = &c.candidates[self.chosen[i] as usize];
+                    let rest = set & !(1 << i);
+                    (p.on_floor || p.support & grid(rest) != 0) && self.reachable_subset(builder, rest, false, known)
+                });
+            known[set] = 1 + ok as u8;
+        }
+        known[set] == 2
+    }
+
+    fn run(&mut self, builder: &mut Builder, filled: Grid, remaining: PieceCounter) {
+        let c = self.c;
+        if !c.s.step() || c.slot.closed(filled) {
+            return;
+        }
+        let height = c.s.req.height;
+        let t_mask = mask_of(c.t);
+        let left = c.k - self.chosen.len();
+        let under = self.missing_support(filled);
+        let ready = c.slot.ready(filled);
+        if left == 0 && !(ready && under.is_none()) {
+            return;
+        }
+        let depth = self.chosen.len();
+        if self.lists.len() == depth {
+            self.lists.push(Vec::new());
+        }
+        let mut list = std::mem::take(&mut self.lists[depth]);
+        list.clear();
+        let free = |banned: &[bool], i: usize, p: &RoofPiece| !banned[i] && p.mask & (filled | t_mask) == 0 && remaining.get(p.placed.piece) > 0;
+        if let Some(under) = under {
+            for (i, p) in c.candidates.iter().enumerate() {
+                if p.mask & under != 0 && free(&self.banned, i, p) {
+                    list.push(i as u32);
+                }
+            }
+        } else if !ready {
+            let missing = c.slot.need.saturating_sub((filled & c.slot.corners).count_ones());
+            if missing > 0 {
+                // With `n` corners open, one of any `n - missing + 1` of them gets filled.
+                let mut corners = c.slot.corners & !filled;
+                if corners.count_ones() < missing {
+                    self.lists[depth] = list;
+                    return;
+                }
+                for _ in 1..missing {
+                    corners &= corners - 1;
+                }
+                for (i, p) in c.candidates.iter().enumerate() {
+                    if p.mask & corners != 0 && free(&self.banned, i, p) {
+                        list.push(i as u32);
+                    }
+                }
+            } else {
+                // For every source still open, the first earlier kick that is not blocked.
+                let next: Vec<(Grid, Grid)> = c
+                    .slot
+                    .sources
+                    .iter()
+                    .filter(|s| s.empty & filled == 0)
+                    .filter_map(|s| s.earlier.iter().find(|&&e| e & filled == 0).map(|&e| (s.empty, e)))
+                    .collect();
+                for (i, p) in c.candidates.iter().enumerate() {
+                    if next.iter().any(|&(empty, e)| p.mask & e != 0 && p.mask & empty == 0) && free(&self.banned, i, p) {
+                        list.push(i as u32);
+                    }
+                }
+            }
+        } else {
+            let cols = Columns::from_grid(filled, height, c.extra);
+            let t_now = visible(c.t, height, c.extra);
+            let mut way = None;
+            if depth > 0 {
+                let (kind, name) = t_spin(builder, c.s.req.movement, &cols, &t_now, height);
+                if kind != TSpin::None {
+                    if self.in_some_order(builder) {
+                        let mut key: Vec<Placed> = self.chosen.iter().map(|&i| c.candidates[i as usize].placed).collect();
+                        key.sort();
+                        self.found.push((key, Vec::new(), kind, name));
+                    }
+                    // A larger roof needs every piece only when it would fail without the last one,
+                    // so another piece has to stand in the T's way first.
+                    if left < 2 {
+                        self.lists[depth] = list;
+                        return;
+                    }
+                    let kept: Vec<usize> = (0..height).filter(|&r| c.extra & (1 << r) == 0).collect();
+                    let cells = c.s.req.movement.tspin_way(&cols, &t_now, height).expect("the T spins in");
+                    way = Some(cells.iter().filter(|c| (c.1 as usize) < kept.len()).fold(0, |m, &(x, y)| m | bit(x as usize, kept[y as usize])));
+                } else if left == 0 || loose_possible(c.s, builder, &cols, &t_now).is_none() {
+                    self.lists[depth] = list;
+                    return;
+                }
+            }
+            for (i, p) in c.candidates.iter().enumerate() {
+                let wanted = match way {
+                    Some(way) => p.mask & way != 0,
+                    None => p.on_floor || p.support & filled != 0,
+                };
+                if wanted && free(&self.banned, i, p) {
+                    list.push(i as u32);
+                }
+            }
+        }
+        for &i in &list {
+            let p = &c.candidates[i as usize];
+            let next = filled | p.mask;
+            if full_rows(next, height) == c.extra && full_rows(next | t_mask, height) == c.rows | c.extra {
+                self.chosen.push(i);
+                self.run(builder, next, remove(remaining, p.placed.piece));
+                self.chosen.pop();
+            }
+            self.banned[i as usize] = true;
+        }
+        for &i in &list {
+            self.banned[i as usize] = false;
+        }
+        self.lists[depth] = list;
+    }
+}
+
+/// The search for one roof ([`run_first`]): adds supported pieces in table order.
 fn roof_dfs(
     c: &RoofCtx,
     builder: &mut Builder,
@@ -1984,6 +2178,41 @@ mod tests {
     use super::*;
     use crate::kicks::RotationSystem;
     use crate::reach::DropType;
+
+    /// Every roof search of the tests is repeated by adding supported pieces in every order. Both ways
+    /// must find the same roofs, apart from those with a piece the T-spin works without (they are
+    /// dropped later in any case).
+    pub(super) fn same_roofs(c: &RoofCtx, builder: &mut Builder, filled: Grid, remaining: PieceCounter, found: &[Roofed]) {
+        let height = c.s.req.height;
+        let mut listed = Vec::new();
+        roof_dfs(c, builder, filled, remaining, &mut Vec::new(), &mut FxHashSet::default(), &mut listed);
+        let mut needed = |roofs: &[Roofed]| -> Vec<Vec<Placed>> {
+            let mut out: Vec<Vec<Placed>> = roofs.iter().map(|r| r.0.clone()).collect();
+            out.retain(|roof| {
+                (0..roof.len()).all(|i| {
+                    let rest: Vec<&RoofPiece> = roof.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| c.candidates.iter().find(|q| q.placed == *p).unwrap()).collect();
+                    let grid = rest.iter().fold(filled, |g, p| g | p.mask);
+                    rest.iter().any(|p| !p.on_floor && p.support & grid == 0)
+                        || t_spin(builder, c.s.req.movement, &Columns::from_grid(grid, height, c.extra), &visible(c.t, height, c.extra), height).0 == TSpin::None
+                })
+            });
+            out.sort();
+            out
+        };
+        assert_eq!(needed(&listed), needed(found));
+    }
+
+    /// Roofs that need a piece only because another one is in the T's way (see [`RoofSearch`]).
+    #[test]
+    fn roofs_with_a_guide_piece() {
+        let field = (0..3).flat_map(|x| [(x, 0), (x + 7, 0)]).chain([(0, 1), (1, 1), (7, 1), (8, 1), (9, 1), (0, 2), (1, 2)]).fold(0, |g, (x, y)| g | bit(x, y));
+        let movement = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let pieces = "TLTILJO".chars().fold(PieceCounter::EMPTY, |c, p| c.add(Piece::from_char(p).unwrap()));
+        let req = SpinRequest { field, height: 6, fill_bottom: 0, fill_top: 4, required_lines: 2, pieces, search_roof: true, max_roof: None, movement: &movement };
+        let all = run(&req).unwrap();
+        // `same_roofs` does the comparing; larger roofs must be there to compare.
+        assert!((0..all.len()).any(|i| all.get(i).roof.len() >= 3));
+    }
 
     /// solution-finder's documentation example (`spin -t v115@zgD8FeE8EeF8DeG8CeH8LeAgH -p *p7 -ft 4`)
     /// reports 201 solutions; the same 201 fields are found here.
