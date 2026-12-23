@@ -607,6 +607,10 @@ struct Cover<'s> {
     /// Optional cut: no T-spin can follow once the T is on the ground and every kick source
     /// is blocked (see [`Entry`]).
     entry: Option<Entry>,
+    /// Optional cut: pieces that nothing can hold up any more (see [`Props`]).
+    props: Option<&'s Props>,
+    /// Chosen pieces that do not rest on the field or the floor: the cells that could hold them.
+    hanging: Vec<Grid>,
 }
 
 /// The cells each kick source into the T's slot needs empty, and the cells under the T,
@@ -628,8 +632,177 @@ impl Entry {
     }
 }
 
+/// What can hold up the pieces of a cover. Every piece, and the T, has to rest on the floor, the
+/// field or another piece in the end, and the pieces left over after the cover are the only ones
+/// that can be put under those that do not. A cover that would need more of them is given up while
+/// it is built.
+struct Props {
+    /// Field cells.
+    field: Grid,
+    /// Cells that cannot hold a piece: the T's.
+    never: Grid,
+    /// The cells that could hold the T (`None` when it rests on the floor).
+    t_under: Option<Grid>,
+    /// Rows cleared before the T, which a piece may come to rest through.
+    extra: Grid,
+    extra_rows: u16,
+    /// For every cell, the cells of all placements that cover it.
+    near: Vec<Grid>,
+}
+
+impl Props {
+    fn new(s: &Search, t_mask: Grid, extra: u16, avail: PieceCounter) -> Props {
+        let field = s.field_def.grid;
+        let extra_cells = row_mask(extra, s.req.height);
+        let near = s
+            .by_cell
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter(|&&i| s.masks[i as usize] & (field | t_mask) == 0)
+                    .filter(|&&i| avail.get(s.pieces[i as usize].piece) > 0 && s.pieces[i as usize].need() & !extra == 0)
+                    .fold(0, |g, &i| g | s.masks[i as usize])
+            })
+            .collect();
+        Props { field, never: t_mask, t_under: cells_under(t_mask, extra_cells), extra: extra_cells, extra_rows: extra, near }
+    }
+
+    /// The cells of all placements that cover one of `cells`.
+    fn around(&self, mut cells: Grid) -> Grid {
+        let mut out = 0;
+        while cells != 0 {
+            out |= self.near[cells.trailing_zeros() as usize];
+            cells &= cells - 1;
+        }
+        out
+    }
+
+    /// Cells right above `solid` or the floor, or above them once rows of `extra` are gone.
+    fn on_top(&self, solid: Grid) -> Grid {
+        let mut new = (solid << WIDTH) | ROW;
+        let mut top = new;
+        loop {
+            new = ((new & self.extra) << WIDTH) & !top;
+            if new == 0 {
+                return top;
+            }
+            top |= new;
+        }
+    }
+
+    /// Can `spare` more pieces, besides those that cover `uncovered`, still hold up the T and
+    /// every piece of `hanging`? `true` when in doubt.
+    fn enough(&self, hanging: &[Grid], used: Grid, uncovered: Grid, spare: u32) -> bool {
+        let solid = self.field | used | uncovered;
+        // For each piece that only a spare piece can hold up: the free cells under it, and every
+        // cell of a placement that covers one of those.
+        let mut open = [(0 as Grid, 0 as Grid); 16];
+        let mut n = 0;
+        for &under in hanging.iter().chain(&self.t_under) {
+            if under & solid != 0 {
+                continue;
+            }
+            let free = under & !self.never;
+            let around = self.around(free);
+            if around & uncovered != 0 {
+                continue;
+            }
+            if spare == 0 || around == 0 {
+                return false;
+            }
+            if n < open.len() {
+                open[n] = (free, around);
+                n += 1;
+            }
+        }
+        n <= spare as usize || !more_apart(&open[..n], spare as usize)
+    }
+
+    /// [`Props::enough`] for a finished cover, with the placements that really fit: `filled` are the
+    /// blocks without the T, `left` the pieces not used yet, and no piece may complete a row.
+    fn can_hold(&self, s: &Search, hanging: &[Grid], filled: Grid, left: PieceCounter) -> bool {
+        let spare = left.total() as usize;
+        let mut open = [(0 as Grid, 0 as Grid); 16];
+        let mut n = 0;
+        for &under in hanging.iter().chain(&self.t_under).filter(|&u| u & filled == 0) {
+            if spare == 0 {
+                return false;
+            }
+            if n < open.len() {
+                open[n] = (under & !self.never, 0);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return true;
+        }
+        let blocks = filled | self.never;
+        let full = full_rows(blocks, s.req.height);
+        let top = self.on_top(filled);
+        for i in 0..n {
+            let mut cells = open[i].0;
+            while cells != 0 {
+                for &p in &s.by_cell[cells.trailing_zeros() as usize] {
+                    let m = s.masks[p as usize];
+                    let placed = &s.pieces[p as usize];
+                    if m & blocks != 0 || left.get(placed.piece) == 0 || placed.need() & !self.extra_rows != 0 {
+                        continue;
+                    }
+                    if spare == 1 {
+                        // One piece has to do it all, and rest on something itself.
+                        if m & top != 0 && open[..n].iter().all(|o| o.0 & m != 0) && full_rows(blocks | m, s.req.height) == full {
+                            return true;
+                        }
+                    } else if full_rows(blocks | m, s.req.height) == full {
+                        open[i].1 |= m;
+                    }
+                }
+                cells &= cells - 1;
+            }
+            if open[i].1 == 0 {
+                return false;
+            }
+        }
+        n <= spare || !more_apart(&open[..n], spare)
+    }
+}
+
+/// Are there more than `spare` pieces of which no two can be held up by the same one? For each: the
+/// free cells under it, and every cell of a placement that covers one of those.
+fn more_apart(open: &[(Grid, Grid)], spare: usize) -> bool {
+    (0..open.len()).any(|first| {
+        let mut apart = [first; 16];
+        let mut count = 1;
+        for i in (0..open.len()).filter(|&i| i != first) {
+            if apart[..count].iter().all(|&j| open[j].1 & open[i].0 == 0) {
+                apart[count] = i;
+                count += 1;
+            }
+        }
+        count > spare
+    })
+}
+
+/// The cells a piece can rest on: right below its cells, and further down through the rows of
+/// `extra` (they may be gone when it is placed). `None` when it can rest on the floor.
+fn cells_under(mask: Grid, extra: Grid) -> Option<Grid> {
+    let mut cells = mask;
+    let mut under = 0;
+    while cells != 0 {
+        if cells & ROW != 0 {
+            return None;
+        }
+        cells >>= WIDTH;
+        under |= cells;
+        cells &= extra;
+    }
+    Some(under & !mask)
+}
+
 #[derive(Clone, Copy)]
 struct Cand {
+    /// What the piece can rest on, when it is neither on the floor nor on the field.
+    under: Option<Grid>,
     mask: Grid,
     piece: Piece,
     id: u32,
@@ -642,6 +815,7 @@ impl<'s> Cover<'s> {
     /// are none) and inside it; a piece touching the former must also touch the latter.
     #[allow(clippy::too_many_arguments)]
     fn new(s: &'s Search<'s>, extra: u16, line_cells: Grid, blocked: Grid, required: Grid, avail: PieceCounter, outside: Grid, inside: Grid) -> Cover<'s> {
+        let extra_cells = row_mask(extra, s.req.height);
         let mut cands = Vec::new();
         let mut start = vec![0u32; Grid::BITS as usize + 1];
         for c in 0..Grid::BITS as usize {
@@ -656,12 +830,13 @@ impl<'s> Cover<'s> {
                     if need & !extra != 0 || (need != 0 && m & line_cells != 0) {
                         continue;
                     }
-                    cands.push(Cand { mask: m, piece: placed.piece, id: i });
+                    let under = cells_under(m, extra_cells).filter(|u| u & s.field_def.grid == 0);
+                    cands.push(Cand { under, mask: m, piece: placed.piece, id: i });
                 }
             }
             start[c + 1] = cands.len() as u32;
         }
-        Cover { s, required, avail, cands, start, entry: None }
+        Cover { s, required, avail, cands, start, entry: None, props: None, hanging: Vec::new() }
     }
 
     fn cands(&self, cell: usize) -> &[Cand] {
@@ -704,7 +879,7 @@ impl<'s> Cover<'s> {
         Some(best.1)
     }
 
-    fn run(&self, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, emit: &mut impl FnMut(&[u32])) {
+    fn run(&mut self, used: Grid, counter: PieceCounter, chosen: &mut Vec<u32>, emit: &mut impl FnMut(&[u32], &[Grid])) {
         if !self.s.step() {
             return;
         }
@@ -712,23 +887,31 @@ impl<'s> Cover<'s> {
             return;
         }
         let uncovered = self.required & !used;
-        if uncovered == 0 {
-            emit(chosen);
-            return;
-        }
         let left = self.avail.total() - counter.total();
         if uncovered.count_ones() > 4 * left {
+            return;
+        }
+        if self.props.is_some_and(|p| !p.enough(&self.hanging, used, uncovered, left - uncovered.count_ones().div_ceil(4))) {
+            return;
+        }
+        if uncovered == 0 {
+            emit(chosen, &self.hanging);
             return;
         }
         let Some(cell) = self.branch_cell(uncovered, used, counter) else {
             return;
         };
-        for c in self.cands(cell) {
-            if !self.fits(c, used, counter) {
+        for i in self.start[cell]..self.start[cell + 1] {
+            let c = self.cands[i as usize];
+            if !self.fits(&c, used, counter) {
                 continue;
             }
             chosen.push(c.id);
+            self.hanging.extend(c.under);
             self.run(used | c.mask, counter.add(c.piece), chosen, emit);
+            if c.under.is_some() {
+                self.hanging.pop();
+            }
             chosen.pop();
         }
     }
@@ -1048,9 +1231,17 @@ fn search_rows(
         (sources, to_grid(&under), under.iter().any(|&(_, y)| y < 0))
     };
     let slot = Slot { corners: open.iter().fold(0, |m, b| m | b), need: need as u32, sources };
+    let props = Props::new(s, t_mask, extra, avail);
     // A set is kept only under the one (rows, extra) pair it really clears, so duplicates
-    // can only come from the corner choices below.
-    let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
+    // can only come from the corner choices below: a set is found under every choice of corners
+    // it fills as long as each piece fills a cell the choice requires. The first one counts.
+    let found_before = |set: &[u32], grid: Grid, choice: u32| {
+        let filled = (0..open.len()).filter(|&i| grid & open[i] != 0).fold(0u32, |m, i| m | 1 << i);
+        (0..choice).filter(|c| c.count_ones() as usize == need && c & !filled == 0).any(|c| {
+            let required = (0..open.len()).filter(|&i| c & (1 << i) != 0).fold(base_required, |m, i| m | open[i]);
+            set.iter().all(|&i| s.masks[i as usize] & required != 0)
+        })
+    };
     for choice in 0u32..(1 << open.len()) {
         if choice.count_ones() as usize != need {
             continue;
@@ -1071,25 +1262,30 @@ fn search_rows(
         // follow, and the whole branch is skipped. `classify` would still list a set whose T
         // floats as unbuildable, so only a T on the ground counts.
         cover.entry = Some(Entry { base: field, ground, on_floor, sources: slot.sources.iter().map(|c| c.empty).collect() });
+        cover.props = Some(&props);
         if s.stopped() {
             return;
         }
         // Each set is checked as soon as the cover search finds it, so the first-solution
         // search can stop early.
-        cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen| {
+        cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen, hanging| {
             if s.stopped() {
+                return;
+            }
+            // The other pieces complete exactly `extra`; the T completes `rows`.
+            let grid = chosen.iter().fold(field, |g, &i| g | s.masks[i as usize]);
+            if full_rows(grid, height) != extra || full_rows(grid | t_mask, height) != full {
+                return;
+            }
+            if found_before(chosen, grid, choice) || !incidental(s, t, rows | extra, fill_rows, chosen) {
+                return;
+            }
+            let left = chosen.iter().fold(avail, |left, &i| remove(left, s.pieces[i as usize].piece));
+            if !props.can_hold(s, hanging, grid, left) {
                 return;
             }
             let mut set = chosen.to_vec();
             set.sort_unstable();
-            // The other pieces complete exactly `extra`; the T completes `rows`.
-            let grid = set.iter().fold(field, |g, &i| g | s.masks[i as usize]);
-            if full_rows(grid, height) != extra || full_rows(grid | t_mask, height) != full {
-                return;
-            }
-            if !seen.insert(set.clone()) || !incidental(s, t, rows | extra, fill_rows, &set) {
-                return;
-            }
             // solution-finder adds corner (wall) pieces only while the fill pieces alone leave
             // fewer than three corners.
             let (line_part, wall_part): (Vec<u32>, Vec<u32>) =
@@ -1872,9 +2068,9 @@ mod tests {
             let required = row_mask(rows, height) & !field;
             let mut want = Vec::new();
             covers_lowest_first(&search, required, field, avail, 0, PieceCounter::EMPTY, &mut Vec::new(), &mut want);
-            let cover = Cover::new(&search, 0, 0, field, required, avail, 0, 0);
+            let mut cover = Cover::new(&search, 0, 0, field, required, avail, 0, 0);
             let mut got = Vec::new();
-            cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen| {
+            cover.run(0, PieceCounter::EMPTY, &mut Vec::new(), &mut |chosen, _| {
                 let mut set = chosen.to_vec();
                 set.sort_unstable();
                 got.push(set);
