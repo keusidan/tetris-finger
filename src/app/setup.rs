@@ -1,6 +1,8 @@
 //! `setup`: every way to fill the fill cells (optionally using margin cells).
 
 use super::common::*;
+use rayon::prelude::*;
+use std::io::Write;
 use tetris_finger::colorfield::{ColorField, EMPTY, FILL, FREE, GRAY, MARGIN, parse_color_names, piece_color};
 use tetris_finger::field::{Grid, WIDTH, bit};
 use tetris_finger::fumen::{self, Page};
@@ -222,7 +224,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let start = std::time::Instant::now();
     let result = pool.install(|| setup::run(&request))?;
     let solutions: Vec<&SetupSolution> =
-        result.solutions.iter().filter(|s| !has_holes(&field, height, s, &ops, exclude)).collect();
+        pool.install(|| result.solutions.par_iter().filter(|s| !has_holes(&field, height, s, &ops, exclude)).collect());
 
     log.out("# Search");
     log.out(format!("Candidates = {}", result.candidates));
@@ -268,12 +270,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let base_name = opts.get("output-base").unwrap_or("output/setup.html").to_owned();
     if format == "csv" {
-        let mut text = String::from("fumen,use,num-build\n");
-        for s in &solutions {
-            text.push_str(&format!("{},{},{}\n", link(s), s.name, s.orders));
-        }
         let out = if base_name == "-" { "-".into() } else { with_extension(&base_name, "csv") };
-        write_output(&out, &text)?;
+        let mut file = open_output(&out)?;
+        file.write_all(b"fumen,use,num-build\n")
+            .and_then(|()| write_rows(&pool, &mut file, &solutions, 1 << 10, |text, s| writeln!(text, "{},{},{}", link(s), s.name, s.orders)))
+            .and_then(|()| file.flush())
+            .map_err(|e| format!("Failed to output file {}: {e}", out.display()))?;
     } else {
         let mut html = String::from(
             "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>tetris-finger setup</title></head><body>\n",
@@ -281,12 +283,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         html.push_str(&format!("<h1>{} solutions</h1>\n", solutions.len()));
         // Group by filled shape (column heights).
         let mut groups: Vec<(Grid, Vec<&SetupSolution>)> = Vec::new();
+        let mut place: rustc_hash::FxHashMap<Grid, usize> = rustc_hash::FxHashMap::default();
         for s in &solutions {
             let key = s.grid();
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => v.push(s),
-                None => groups.push((key, vec![s])),
-            }
+            let at = *place.entry(key).or_insert_with(|| {
+                groups.push((key, Vec::new()));
+                groups.len() - 1
+            });
+            groups[at].1.push(s);
         }
         for (shape, group) in &groups {
             let filled = *shape | blocks;
@@ -301,9 +305,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 html.push('\n');
             }
             html.push_str("</pre><ul>\n");
-            for s in group {
-                html.push_str(&format!("<li><a href=\"{}\" target=\"_blank\">{} [{}]</a></li>\n", link(s), s.name, s.orders));
-            }
+            let line = |s: &&SetupSolution| format!("<li><a href=\"{}\" target=\"_blank\">{} [{}]</a></li>\n", link(s), s.name, s.orders);
+            html.push_str(&pool.install(|| group.par_iter().map(line).collect::<Vec<_>>()).concat());
             html.push_str("</ul></section>\n");
         }
         html.push_str("</body></html>\n");

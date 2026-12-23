@@ -205,6 +205,7 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
     let tasks = enumerator.split(2);
     let results: Vec<(usize, Vec<SetupSolution>)> = tasks
         .par_iter()
+        .with_max_len(1)
         .map_init(Builder::new, |builder, (used, counter, chosen)| {
             let mut found = Vec::new();
             let mut candidates = 0;
@@ -242,7 +243,7 @@ pub fn run(request: &SetupRequest) -> Result<SetupResult, String> {
         .collect();
     let candidates = results.iter().map(|(c, _)| c).sum();
     let mut solutions: Vec<SetupSolution> = results.into_iter().flat_map(|(_, s)| s).collect();
-    solutions.sort();
+    solutions.par_sort();
     Ok(SetupResult { solutions, candidates })
 }
 
