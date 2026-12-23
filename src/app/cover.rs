@@ -1,10 +1,12 @@
 //! `cover`: which sequences can build each given setup, and how much they cover together.
 
 use super::common::*;
+use rayon::prelude::*;
+use std::io::Write;
 use tetris_finger::cover::{self, CoverOptions, CoverSetup, Mode};
 use tetris_finger::fumen;
+use tetris_finger::pattern::SeqDfa;
 use tetris_finger::percent::Bits;
-use tetris_finger::piece::Piece;
 
 pub const SPEC: Spec = &[
     ("h", "help", Kind::Flag),
@@ -31,6 +33,32 @@ pub const SPEC: Spec = &[
 
 fn pct(a: u64, b: u64) -> f64 {
     if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 }
+}
+
+/// A setup no sequence builds keeps no words: with many setups most of the memory would be zeros.
+fn drop_empty(bits: Bits) -> Bits {
+    if bits.words.iter().all(|&w| w == 0) { Bits { words: Vec::new(), len: bits.len } } else { bits }
+}
+
+/// Rows `from..to` of the CSV: the sequence, then O or X for every setup.
+fn csv_rows(dfa: &SeqDfa, results: &[&Bits], from: u64, to: u64) -> Vec<u8> {
+    let mut text: Vec<u8> = Vec::new();
+    let mut marks_at: Vec<usize> = Vec::with_capacity((to - from) as usize);
+    let blank = b",X".repeat(results.len());
+    for index in from..to {
+        text.extend(dfa.sequence_at(0, index).iter().map(|p| p.name() as u8));
+        marks_at.push(text.len());
+        text.extend_from_slice(&blank);
+        text.push(b'\n');
+    }
+    for (k, bits) in results.iter().enumerate().filter(|(_, bits)| !bits.words.is_empty()) {
+        for (index, at) in (from..to).zip(&marks_at) {
+            if bits.get(index) {
+                text[at + 2 * k + 1] = b'O';
+            }
+        }
+    }
+    text
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -100,7 +128,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let start = std::time::Instant::now();
     let dfa = cover::sequence_dfa(&patterns);
     let total = dfa.count[0];
-    let mut results: Vec<Bits> = pool.install(|| setups.iter().map(|s| cover::cover_bits(s, &movement, &dfa, &options)).collect());
+    let mut results: Vec<Bits> = pool.install(|| setups.par_iter().map(|s| cover::cover_bits(s, &movement, &dfa, &options)).map(drop_empty).collect());
     if priority {
         // Only the first setup (in input order, a mirror right after its original) that builds a sequence counts.
         let mut taken = vec![0u64; total.div_ceil(64) as usize];
@@ -112,7 +140,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let counts: Vec<u64> = results.iter().map(|b| b.count_range(0, total)).collect();
+    let counts: Vec<u64> = results.iter().map(|b| if b.words.is_empty() { 0 } else { b.count_range(0, total) }).collect();
 
     let mut order: Vec<usize> = (0..setups.len()).collect();
     match opts.get("sort").unwrap_or("input").to_ascii_lowercase().as_str() {
@@ -133,6 +161,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut and = vec![u64::MAX; words];
     let ones = |v: &[u64]| -> u64 { Bits { words: v.to_vec(), len: total }.count_range(0, total) };
     for &i in &order {
+        if results[i].words.is_empty() {
+            and.fill(0);
+        }
         for (k, w) in results[i].words.iter().enumerate() {
             or[k] |= w;
             and[k] &= w;
@@ -158,16 +189,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     csv.push('\n');
-    for index in 0..total {
-        let seq: String = dfa.sequence_at(0, index).iter().map(|p: &Piece| p.name()).collect();
-        csv.push_str(&seq);
-        for &i in &order {
-            csv.push_str(if results[i].get(index) { ",O" } else { ",X" });
-        }
-        csv.push('\n');
-    }
+    // Blocks of rows are made in parallel and written in order, so only a few are in memory.
+    const BLOCK_BYTES: usize = 4 << 20;
     let out = with_extension(opts.get("output-base").unwrap_or("output/cover.csv"), "csv");
-    write_output(&out, &csv)?;
+    let fail = |e: std::io::Error| format!("Failed to output file {}: {e}", out.display());
+    let mut w = open_output(&out)?;
+    w.write_all(csv.as_bytes()).map_err(fail)?;
+    let ordered: Vec<&Bits> = order.iter().map(|&i| &results[i]).collect();
+    let rows = (BLOCK_BYTES / (2 * ordered.len() + 16)).max(1) as u64;
+    let blocks: Vec<u64> = (0..total.div_ceil(rows)).collect();
+    for part in blocks.chunks(pool.current_num_threads() * 4) {
+        let texts: Vec<Vec<u8>> =
+            pool.install(|| part.par_iter().with_max_len(1).map(|&b| csv_rows(&dfa, &ordered, b * rows, ((b + 1) * rows).min(total))).collect());
+        for text in &texts {
+            w.write_all(text).map_err(fail)?;
+        }
+    }
+    w.flush().map_err(fail)?;
+    drop(w);
     log.out(format!("  -> {}", out.display()));
     log.out("");
     log.out("# Finalize");
