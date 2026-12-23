@@ -13,6 +13,7 @@ pub mod ren;
 pub mod setup;
 pub mod spin;
 pub mod seq;
+mod seq_fast;
 pub mod util;
 pub mod verify;
 

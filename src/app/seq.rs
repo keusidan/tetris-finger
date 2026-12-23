@@ -1,8 +1,10 @@
 //! `util seq`: expand patterns into sequences, optionally through the hold.
 
 use std::collections::HashSet;
+use std::io::Write;
 
 use super::common::*;
+use super::seq_fast::{Code, Job, Seen};
 use tetris_finger::pattern::Pattern;
 use tetris_finger::piece::Piece;
 
@@ -18,6 +20,8 @@ pub const SEQ_SPEC: Spec = &[
     ("n", "num", Kind::Multi),
     ("hh", "head-hold", Kind::Value),
 ];
+
+const TOO_SHORT: &str = "Index out of bounds (the pattern is too short for this mode)";
 
 #[derive(Clone, Copy)]
 enum Op {
@@ -363,24 +367,119 @@ pub fn seq(args: &[String]) -> Result<(), String> {
     let expr = opts.get("expression").map(str::trim).filter(|e| !e.is_empty()).map(regex::Regex::new).transpose().map_err(|e| e.to_string())?;
     let not_expr = opts.get("not-expression").map(str::trim).filter(|e| !e.is_empty()).map(regex::Regex::new).transpose().map_err(|e| e.to_string())?;
 
-    let counts_ok = |s: &[Option<Piece>]| {
-        equations.pieces.iter().all(|&(p, op, v)| op.test(s.iter().filter(|&&q| q == Some(p)).count() as i64, v))
-    };
-    let hold_ok = |holds: i32| equations.hold.is_none_or(|(op, v)| op.test(holds as i64, v));
-    let text_ok = |t: &str| expr.as_ref().is_none_or(|r| r.is_match(t)) && not_expr.as_ref().is_none_or(|r| !r.is_match(t));
-    let name = |s: &[Option<Piece>]| s.iter().map(|p| p.map_or('*', |p| p.name())).collect::<String>();
+    let request = Request { mode: &mode, limit, distinct, starts_without_hold, equations: &equations, expr: expr.as_ref(), not_expr: not_expr.as_ref() };
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let result = request.write(&patterns, &mut out);
+    out.flush().map_err(|e| e.to_string())?;
+    result
+}
 
-    let mut seen = HashSet::new();
-    let mut emit = |t: String| {
-        if !distinct || seen.insert(t.clone()) {
-            println!("{t}");
+struct Request<'a> {
+    mode: &'a str,
+    limit: Option<usize>,
+    distinct: bool,
+    starts_without_hold: bool,
+    equations: &'a Equations,
+    expr: Option<&'a regex::Regex>,
+    not_expr: Option<&'a regex::Regex>,
+}
+
+impl Request<'_> {
+    fn text_ok(&self, t: &str) -> bool {
+        self.expr.is_none_or(|r| r.is_match(t)) && self.not_expr.is_none_or(|r| !r.is_match(t))
+    }
+
+    fn write(&self, patterns: &[Pattern], out: &mut impl Write) -> Result<(), String> {
+        let (mut short, mut long) = (Seen::<u64>::default(), Seen::<u128>::default());
+        let mut listed = HashSet::new();
+        for pattern in patterns {
+            let mut orders = self.orders(pattern.len())?;
+            // Longer lines (only fixed pieces make them possible) are written one by one.
+            let longest = orders.iter().map(Vec::len).max().unwrap_or(0);
+            if longest > u128::PIECES {
+                self.write_listed(pattern, &mut listed, out)?;
+                continue;
+            }
+            // The first sequence stops at the first order that asks for a piece it does not have.
+            let missing = orders.iter().position(|o| o.iter().any(|&i| i >= pattern.len() as i32));
+            let mut elements = element_options(pattern);
+            if let Some(at) = missing {
+                orders.truncate(at);
+                elements.iter_mut().for_each(|e| e.truncate(1));
+            }
+            let keep = |line: &str| {
+                self.equations.pieces.iter().all(|&(p, op, v)| op.test(line.chars().filter(|&c| c == p.name()).count() as i64, v)) && self.text_ok(line)
+            };
+            let job = Job { elements: &elements, orders: &orders, keep, each_piece: self.mode.starts_with("backward-"), distinct: self.distinct };
+            let done = if longest <= u64::PIECES { job.run(&mut short, out) } else { job.run(&mut long, out) };
+            done.map_err(|e| e.to_string())?;
+            if missing.is_some() {
+                return Err(TOO_SHORT.to_owned());
+            }
         }
-    };
-    let take = |s: &[Option<Piece>]| -> Vec<Option<Piece>> { s[..limit.map_or(s.len(), |l| l.min(s.len()))].to_vec() };
-    for pattern in &patterns {
+        Ok(())
+    }
+
+    /// What each line of a pattern of `depth` pieces is made of: indexes into the sequence, `-1` =
+    /// any piece; cut to the length asked for.
+    fn orders(&self, depth: usize) -> Result<Vec<Vec<i32>>, String> {
+        let lookup = match self.mode {
+            "pass" => return Ok(vec![(0..self.limit.map_or(depth, |l| l.min(depth)) as i32).collect()]),
+            "forward" => forward_lookup(self.forward_depth(depth), depth, self.starts_without_hold)?,
+            _ if depth == 0 => return Err("Pattern is empty".to_owned()),
+            _ => reverse_lookup(depth, self.backward_depth(depth), self.starts_without_hold),
+        };
+        // A piece that is missing counts even when the line is cut before it.
+        let missing = |o: &[i32]| o.iter().any(|&i| i >= depth as i32);
+        Ok(lookup
+            .into_iter()
+            .filter(|&(_, holds)| self.hold_ok(holds))
+            .map(|(mut o, _)| {
+                if !missing(&o) {
+                    o.truncate(self.limit.unwrap_or(o.len()));
+                }
+                o
+            })
+            .collect())
+    }
+
+    fn hold_ok(&self, holds: i32) -> bool {
+        self.equations.hold.is_none_or(|(op, v)| op.test(holds as i64, v))
+    }
+
+    fn forward_depth(&self, depth: usize) -> usize {
+        match self.limit {
+            Some(l) => depth.min(l),
+            None => depth.saturating_sub(1),
+        }
+    }
+
+    fn backward_depth(&self, depth: usize) -> usize {
+        match self.limit {
+            Some(l) => depth.max(l),
+            None => depth + 1,
+        }
+    }
+
+    /// The lines of one pattern, one after the other, for any length.
+    fn write_listed(&self, pattern: &Pattern, seen: &mut HashSet<String>, out: &mut impl Write) -> Result<(), String> {
+        let counts_ok = |s: &[Option<Piece>]| {
+            self.equations.pieces.iter().all(|&(p, op, v)| op.test(s.iter().filter(|&&q| q == Some(p)).count() as i64, v))
+        };
+        let hold_ok = |holds: i32| self.hold_ok(holds);
+        let text_ok = |t: &str| self.text_ok(t);
+        let name = |s: &[Option<Piece>]| s.iter().map(|p| p.map_or('*', |p| p.name())).collect::<String>();
+
+        let mut failed = Ok(());
+        let mut emit = |t: String| {
+            if failed.is_ok() && (!self.distinct || seen.insert(t.clone())) {
+                failed = writeln!(out, "{t}");
+            }
+        };
+        let take = |s: &[Option<Piece>]| -> Vec<Option<Piece>> { s[..self.limit.map_or(s.len(), |l| l.min(s.len()))].to_vec() };
         let depth = pattern.len();
         let sequences = expand(pattern);
-        match mode.as_str() {
+        match self.mode {
             "pass" => {
                 for s in &sequences {
                     let s: Vec<Option<Piece>> = take(&s.iter().map(|&p| Some(p)).collect::<Vec<_>>());
@@ -390,18 +489,14 @@ pub fn seq(args: &[String]) -> Result<(), String> {
                 }
             }
             "forward" => {
-                let to_depth = match limit {
-                    Some(l) => depth.min(l),
-                    None => depth.saturating_sub(1),
-                };
-                let lookup = forward_lookup(to_depth, depth, starts_without_hold)?;
+                let lookup = forward_lookup(self.forward_depth(depth), depth, self.starts_without_hold)?;
                 for s in &sequences {
                     for (indexes, holds) in &lookup {
                         if !hold_ok(*holds) {
                             continue;
                         }
                         if indexes.iter().any(|&i| i as usize >= s.len()) {
-                            return Err("Index out of bounds (the pattern is too short for this mode)".to_owned());
+                            return Err(TOO_SHORT.to_owned());
                         }
                         let ordered: Vec<Option<Piece>> = indexes.iter().map(|&i| Some(s[i as usize])).collect();
                         let ordered = take(&ordered);
@@ -412,14 +507,10 @@ pub fn seq(args: &[String]) -> Result<(), String> {
                 }
             }
             _ => {
-                let from_depth = match limit {
-                    Some(l) => depth.max(l),
-                    None => depth + 1,
-                };
                 if depth == 0 {
                     return Err("Pattern is empty".to_owned());
                 }
-                let lookup = reverse_lookup(depth, from_depth, starts_without_hold);
+                let lookup = reverse_lookup(depth, self.backward_depth(depth), self.starts_without_hold);
                 for s in &sequences {
                     for (indexes, holds) in &lookup {
                         if !hold_ok(*holds) {
@@ -434,7 +525,7 @@ pub fn seq(args: &[String]) -> Result<(), String> {
                         if !text_ok(&text) {
                             continue;
                         }
-                        if mode == "backward" {
+                        if self.mode == "backward" {
                             emit(text);
                         } else {
                             let mut all = vec![String::new()];
@@ -453,6 +544,43 @@ pub fn seq(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        failed.map_err(|e| e.to_string())
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parallel way writes the same lines in the same order as one line after the other.
+    #[test]
+    fn same_lines_as_listed() {
+        let any = |s: &str| Some(regex::Regex::new(s).unwrap());
+        let sets = ["*p4", "[TIO]!,*p2", "T,I,T;*p3;TIT", "*p2,*p2", "*p1", "*p2;[SZ]!", "TIOLJSZTIOLJSZTIO,*p1"];
+        for mode in ["pass", "forward", "backward", "backward-pass"] {
+            for set in sets {
+                let patterns = tetris_finger::pattern::parse_patterns(set.split(';')).unwrap();
+                if patterns[0].len() > 8 && mode != "pass" {
+                    continue;
+                }
+                for limit in [None, Some(1), Some(2), Some(3), Some(6)] {
+                    for distinct in [true, false] {
+                        for starts_without_hold in [true, false] {
+                            for (num, expr, not_expr) in [(None, None, None), (Some("T=1,HOLD<=2"), None, None), (None, any("^.?[TI]"), any("Z$|\\*S"))] {
+                                let equations = parse_equations(&num.map(str::to_owned).into_iter().collect::<Vec<_>>()).unwrap();
+                                let request = Request { mode, limit, distinct, starts_without_hold, equations: &equations, expr: expr.as_ref(), not_expr: not_expr.as_ref() };
+                                let (mut fast, mut listed) = (Vec::new(), Vec::new());
+                                let got = request.write(&patterns, &mut fast);
+                                let mut seen = HashSet::new();
+                                let want = patterns.iter().try_for_each(|p| request.write_listed(p, &mut seen, &mut listed));
+                                let what = format!("{mode} {set} {limit:?} {distinct} {starts_without_hold} {num:?}");
+                                assert_eq!(got, want, "{what}");
+                                assert!(fast == listed, "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
