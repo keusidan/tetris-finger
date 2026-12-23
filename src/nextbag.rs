@@ -30,13 +30,9 @@ const SMALL: usize = 5;
 /// Memo size up to which states with one piece left are kept too; beyond it they are redone
 /// (they would be most of a large table, and are cheap from the caches).
 const LEAF_MEMO: usize = 6_000_000;
-/// Entries after which the T-spin and children caches start over (they only save time; the
-/// children lists dominate memory: about 40 bytes per field).
-const SPIN_CAP: usize = 8_000_000;
-const KIDS_CAP: usize = 2_000_000;
-/// Entries of the small-state memo (80 bytes each) after which it starts over, so that one
-/// search stays within a few GB; a search that needs more only gets slower.
-const SMALL_CAP: usize = 32_000_000;
+/// Undrawn pieces up to which an answer fits in a `u32` (4! = 24 orders). Most states are of this
+/// kind, so they have a table of their own with smaller entries.
+const TINY: usize = 4;
 const FACT: [usize; 8] = [1, 1, 2, 6, 24, 120, 720, 5040];
 
 /// What counts as success.
@@ -104,23 +100,47 @@ pub fn tspin_now(movement: &Movement, cols: &Columns, goal: &Goal) -> bool {
     false
 }
 
-/// Can two adjacent rows still be cleared by `lines` rows of a T-spin? (sound bound, see above)
-pub fn feasible(cols: &Columns, hold: u8, undrawn: u8, lines: u32) -> bool {
-    let rest = (undrawn & !1).count_ones() + (hold != NO_HOLD && hold != 0) as u32;
-    let lines = lines.max(1);
-    // Enough pieces to fill `lines` empty rows.
-    if 10 * lines <= 4 * rest + 4 {
-        return true;
-    }
-    let empty = |y: u32| 10 - cols.0.iter().filter(|&&c| c >> y & 1 != 0).count() as u32;
-    let top = cols.height() as u32;
-    (0..top.max(1)).any(|y| (y..y + lines).map(empty).sum::<u32>() <= 4 * rest + 4)
+/// Cells the pieces that are left can fill.
+fn cells_left(hold: u8, undrawn: u8) -> u32 {
+    4 * ((undrawn & !1).count_ones() + (hold != NO_HOLD && hold != 0) as u32) + 4
 }
 
+/// Can two adjacent rows still be cleared by `lines` rows of a T-spin? (sound bound, see above)
+pub fn feasible(cols: &Columns, hold: u8, undrawn: u8, lines: u32) -> bool {
+    let lines = lines.max(1);
+    let cells = cells_left(hold, undrawn);
+    if 10 * lines <= cells {
+        return true;
+    }
+    // Filled cells of rows 0-7, 8-15, .. in the bytes of one word each.
+    let mut counts = [0u64; 5];
+    let top = cols.height() as u32;
+    for (i, count) in counts.iter_mut().enumerate().take(top.div_ceil(8) as usize) {
+        *count = cols.0.iter().map(|&c| BYTES[(c >> (8 * i)) as usize & 255]).sum();
+    }
+    let filled = |y: u32| (counts[y as usize / 8] >> (y % 8 * 8)) as u32 & 255;
+    (0..top.max(1)).any(|y| 10 * lines <= cells + (y..y + lines).map(filled).sum::<u32>())
+}
+
+/// Each bit of a byte in a byte of its own.
+static BYTES: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut b = 0;
+        while b < 8 {
+            table[i] |= ((i >> b & 1) as u64) << (8 * b);
+            b += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 /// Fields after placing a non-T piece, flat fields first.
-fn children(movement: &Movement, cols: &Columns, piece: Piece, goal: &Goal) -> Vec<Columns> {
+fn children<K: Key>(movement: &Movement, cols: &Columns, piece: Piece, goal: &Goal) -> std::rc::Rc<[K]> {
     let top = cols.height();
-    let mut out: Vec<(i32, Columns)> = Vec::new();
+    let mut out: Vec<(i32, K)> = Vec::new();
     for p in movement.locked_raw(cols, piece, top) {
         if p.cells().iter().any(|&(_, y)| y as usize >= goal.height) {
             continue;
@@ -138,10 +158,10 @@ fn children(movement: &Movement, cols: &Columns, piece: Piece, goal: &Goal) -> V
             .map(|x| hs[x] - after.0[x].count_ones() as i32)
             .sum();
         let bump: i32 = (0..9).map(|x| (hs[x] - hs[x + 1]).abs()).sum();
-        out.push((8 * holes + bump + 2 * hs.iter().max().unwrap(), after));
+        out.push((8 * holes + bump + 2 * hs.iter().max().unwrap(), K::new(&after)));
     }
     // Equal fields have equal scores, so they end up next to each other.
-    out.sort_unstable_by_key(|e| (e.0, e.1 .0));
+    out.sort_unstable();
     out.dedup();
     out.into_iter().map(|(_, c)| c).collect()
 }
@@ -156,60 +176,164 @@ fn or_at(dst: &mut [u64], src: &[u64], n: usize, at: usize) {
     }
 }
 
-struct Search<'a> {
-    movement: &'a Movement,
-    goal: Goal,
-    memo: FxHashMap<(Columns, u8, u8), (Vec<u64>, Vec<u64>)>,
-    spin: FxHashMap<Columns, bool>,
-    kids: FxHashMap<(Columns, u8), std::rc::Rc<Vec<Columns>>>,
-    small: FxHashMap<(Columns, u8, u8), (u128, u128)>,
+/// A field as a table key, with the held piece and the undrawn pieces added to it.
+trait Key: Copy + Ord + std::hash::Hash {
+    fn new(cols: &Columns) -> Self;
+    fn columns(&self) -> Columns;
+    fn with(self, hold: u8, undrawn: u8) -> Self;
 }
 
-impl Search<'_> {
-    fn spin(&mut self, cols: &Columns) -> bool {
-        if let Some(&b) = self.spin.get(cols) {
+/// Rows a [`Low`] key has room for.
+const LOW_ROWS: usize = 11;
+
+/// A field of at most [`LOW_ROWS`] rows: five columns in each word.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Low([u64; 2]);
+
+impl Key for Low {
+    fn new(cols: &Columns) -> Low {
+        Low([0, 5].map(|from| (0..5).fold(0, |m, x| m | (cols.0[from + x] as u64) << (LOW_ROWS * x))))
+    }
+    fn columns(&self) -> Columns {
+        Columns(std::array::from_fn(|x| (self.0[x / 5] >> (LOW_ROWS * (x % 5))) as u32 & ((1 << LOW_ROWS) - 1)))
+    }
+    fn with(self, hold: u8, undrawn: u8) -> Low {
+        Low([self.0[0] | (hold as u64) << (5 * LOW_ROWS), self.0[1] | (undrawn as u64) << (5 * LOW_ROWS)])
+    }
+}
+
+/// Fields have at most 24 rows, so the top bits of the columns are free.
+impl Key for Columns {
+    fn new(cols: &Columns) -> Columns {
+        *cols
+    }
+    fn columns(&self) -> Columns {
+        *self
+    }
+    fn with(mut self, hold: u8, undrawn: u8) -> Columns {
+        self.0[0] |= (hold as u32) << 24;
+        self.0[1] |= (undrawn as u32) << 24;
+        self
+    }
+}
+
+/// Entries after which each table starts over. They only save time, so the answers do not depend
+/// on them.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    tiny: usize,
+    small: usize,
+    spin: usize,
+    /// Fields in all children lists together, and lists.
+    kids: usize,
+}
+
+impl Limits {
+    /// Limits for tables of `bytes` in total.
+    fn new<K: Key>(bytes: u64) -> Limits {
+        // Tables double their size: the largest one whose old and new copy fit in the share.
+        let entries = |share: f64, entry: usize| -> usize {
+            let slots = (bytes as f64 * share / 1.5 / (entry + 1) as f64) as usize;
+            let slots = if slots.is_power_of_two() { slots } else { slots.next_power_of_two() / 2 };
+            slots.max(1 << 12) / 8 * 7
+        };
+        let key = size_of::<K>();
+        Limits {
+            tiny: entries(0.4, key + size_of::<(u32, u32)>()),
+            small: entries(0.05, key + size_of::<(u128, u128)>()),
+            spin: entries(0.15, key + 1),
+            kids: (bytes as f64 * 0.4 / (key + 4) as f64) as usize,
+        }
+    }
+}
+
+struct Search<'a, K: Key> {
+    movement: &'a Movement,
+    goal: Goal,
+    limits: Limits,
+    memo: FxHashMap<K, (Vec<u64>, Vec<u64>)>,
+    spin: FxHashMap<K, bool>,
+    kids: FxHashMap<K, std::rc::Rc<[K]>>,
+    kids_fields: usize,
+    small: FxHashMap<K, (u128, u128)>,
+    tiny: FxHashMap<K, (u32, u32)>,
+}
+
+impl<K: Key> Search<'_, K> {
+    fn spin(&mut self, field: K, cols: &Columns) -> bool {
+        if let Some(&b) = self.spin.get(&field) {
             return b;
         }
         let b = tspin_now(self.movement, cols, &self.goal);
-        if self.spin.len() >= SPIN_CAP {
+        if self.spin.len() >= self.limits.spin {
             self.spin.clear();
         }
-        self.spin.insert(*cols, b);
+        self.spin.insert(field, b);
         b
     }
 
-    fn kids(&mut self, cols: &Columns, piece: u8) -> std::rc::Rc<Vec<Columns>> {
-        if let Some(v) = self.kids.get(&(*cols, piece)) {
+    fn kids(&mut self, field: K, cols: &Columns, piece: u8) -> std::rc::Rc<[K]> {
+        let key = field.with(piece, 0);
+        if let Some(v) = self.kids.get(&key) {
             return v.clone();
         }
-        let v = std::rc::Rc::new(children(
-            self.movement,
-            cols,
-            Piece::from_index(piece as usize),
-            &self.goal,
-        ));
-        if self.kids.len() >= KIDS_CAP {
+        let v = children(self.movement, cols, Piece::from_index(piece as usize), &self.goal);
+        // A list and its place in the table cost about as much as four fields.
+        self.kids_fields += v.len() + 4;
+        if self.kids_fields >= self.limits.kids {
             self.kids.clear();
+            self.kids_fields = v.len() + 4;
         }
-        self.kids.insert((*cols, piece), v.clone());
+        self.kids.insert(key, v.clone());
         v
+    }
+
+    fn known(&self, key: &K, n: usize) -> (u128, u128) {
+        if n <= TINY {
+            self.tiny.get(key).map_or((0, 0), |&(a, b)| (a as u128, b as u128))
+        } else {
+            self.small.get(key).copied().unwrap_or((0, 0))
+        }
+    }
+
+    fn keep(&mut self, key: K, n: usize, done: u128, out: u128) {
+        if n > TINY {
+            if self.small.len() >= self.limits.small {
+                self.small.clear();
+            }
+            self.small.insert(key, (done, out));
+        } else if n >= 2 || self.tiny.len() < LEAF_MEMO.min(self.limits.tiny / 2) {
+            if self.tiny.len() >= self.limits.tiny {
+                self.tiny.clear();
+            }
+            self.tiny.insert(key, (done as u32, out as u32));
+        }
     }
 
     /// [`Search::solve`] for at most [`SMALL`] undrawn pieces: the answer fits in a `u128`, so
     /// nothing is allocated.
-    fn solve_small(&mut self, cols: &Columns, hold: u8, undrawn: u8, demand: u128) -> u128 {
+    fn solve_small(&mut self, field: K, hold: u8, undrawn: u8, demand: u128) -> u128 {
         let n = undrawn.count_ones() as usize;
-        if !feasible(cols, hold, undrawn, self.goal.lines) {
-            return 0;
-        }
-        let key = (*cols, hold, undrawn);
-        let (done, mut out) = self.small.get(&key).copied().unwrap_or((0, 0));
+        // With enough pieces for `lines` empty rows the field does not matter, and most states are
+        // known already: unpack the field as late as possible.
+        let unpacked = if 10 * self.goal.lines <= cells_left(hold, undrawn) {
+            None
+        } else {
+            let cols = field.columns();
+            if !feasible(&cols, hold, undrawn, self.goal.lines) {
+                return 0;
+            }
+            Some(cols)
+        };
+        let key = field.with(hold, undrawn);
+        let (done, mut out) = self.known(&key, n);
         let need = demand & !done;
         if need == 0 {
             return out;
         }
+        let cols = &unpacked.unwrap_or_else(|| field.columns());
         if n == 0 {
-            if hold == 0 && self.spin(cols) {
+            if hold == 0 && self.spin(field, cols) {
                 out = 1;
             }
         } else {
@@ -230,20 +354,20 @@ impl Search<'_> {
                     continue;
                 }
                 let take =
-                    |s: &mut Self, out: &mut u128, d: &mut u128, a: &Columns, h: u8| -> bool {
+                    |s: &mut Self, out: &mut u128, d: &mut u128, a: K, h: u8| -> bool {
                         let r = s.solve_small(a, h, rest, *d) & *d;
                         *out |= r << at;
                         *d = open(*out);
                         *d == 0
                     };
                 if c == 0 {
-                    if self.spin(cols) {
+                    if self.spin(field, cols) {
                         out |= d << at;
                         continue;
                     }
                 } else {
                     let mut closed = false;
-                    for a in self.kids(cols, c).iter() {
+                    for &a in self.kids(field, cols, c).iter() {
                         if take(self, &mut out, &mut d, a, hold) {
                             closed = true;
                             break;
@@ -254,13 +378,13 @@ impl Search<'_> {
                     }
                 }
                 if hold == NO_HOLD {
-                    take(self, &mut out, &mut d, cols, c);
+                    take(self, &mut out, &mut d, field, c);
                 } else if hold == 0 {
-                    if self.spin(cols) {
+                    if self.spin(field, cols) {
                         out |= d << at;
                     }
                 } else {
-                    for a in self.kids(cols, hold).iter() {
+                    for &a in self.kids(field, cols, hold).iter() {
                         if take(self, &mut out, &mut d, a, c) {
                             break;
                         }
@@ -268,24 +392,20 @@ impl Search<'_> {
                 }
             }
         }
-        if n >= 2 || self.small.len() < LEAF_MEMO {
-            if self.small.len() >= SMALL_CAP {
-                self.small.clear();
-            }
-            self.small.insert(key, (done | need, out));
-        }
+        self.keep(key, n, done | need, out);
         out
     }
 
     /// Orders of `undrawn` that succeed with `hold` held and nothing current; works out at
     /// least the orders in `demand` (others may be reported too).
-    fn solve(&mut self, cols: &Columns, hold: u8, undrawn: u8, demand: &[u64]) -> Vec<u64> {
+    fn solve(&mut self, field: K, hold: u8, undrawn: u8, demand: &[u64]) -> Vec<u64> {
         let n = undrawn.count_ones() as usize;
+        let cols = &field.columns();
         let words = FACT[n].div_ceil(64);
         if !feasible(cols, hold, undrawn, self.goal.lines) {
             return vec![0; words];
         }
-        let key = (*cols, hold, undrawn);
+        let key = field.with(hold, undrawn);
         let (mut done, mut out) = match self.memo.get(&key) {
             Some(e) => e.clone(),
             None => (vec![0u64; words], vec![0u64; words]),
@@ -295,7 +415,7 @@ impl Search<'_> {
             return out;
         }
         if n == 0 {
-            if hold == 0 && self.spin(cols) {
+            if hold == 0 && self.spin(field, cols) {
                 out[0] = 1;
             }
         } else {
@@ -326,7 +446,7 @@ impl Search<'_> {
                 let take = |s: &mut Self,
                             out: &mut Vec<u64>,
                             d: &mut Vec<u64>,
-                            a: &Columns,
+                            a: K,
                             h: u8|
                  -> bool {
                     let r: Vec<u64> = if (rest.count_ones() as usize) <= SMALL {
@@ -347,13 +467,13 @@ impl Search<'_> {
                 };
                 // Place the drawn piece (the T only as the T-spin).
                 if c == 0 {
-                    if self.spin(cols) {
+                    if self.spin(field, cols) {
                         or_at(&mut out, &d, sub, at);
                         continue;
                     }
                 } else {
                     let mut closed = false;
-                    for a in self.kids(cols, c).iter() {
+                    for &a in self.kids(field, cols, c).iter() {
                         if take(self, &mut out, &mut d, a, hold) {
                             closed = true;
                             break;
@@ -365,13 +485,13 @@ impl Search<'_> {
                 }
                 // Hold it (empty hold), or swap and place the held piece.
                 if hold == NO_HOLD {
-                    take(self, &mut out, &mut d, cols, c);
+                    take(self, &mut out, &mut d, field, c);
                 } else if hold == 0 {
-                    if self.spin(cols) {
+                    if self.spin(field, cols) {
                         or_at(&mut out, &d, sub, at);
                     }
                 } else {
-                    for a in self.kids(cols, hold).iter() {
+                    for &a in self.kids(field, cols, hold).iter() {
                         if take(self, &mut out, &mut d, a, c) {
                             break;
                         }
@@ -387,17 +507,43 @@ impl Search<'_> {
     }
 }
 
+/// Bytes one search may use for its tables when `searches` of them run at the same time: a share of
+/// the memory that is free now, where the system tells, otherwise of 8 GB.
+pub fn table_bytes(searches: usize) -> u64 {
+    let free = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+        line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+    });
+    (free.map_or(8 << 30, |kb| kb * 1024) / 10 * 7 / searches.max(1) as u64).max(1 << 26)
+}
+
 /// Bag orders (bitset over [`ORDERS`], see [`order`]) in which the goal is reached from `field`.
 pub fn orders(movement: &Movement, field: &Columns, goal: &Goal) -> Vec<u64> {
-    let mut search = Search {
+    orders_within(movement, field, goal, table_bytes(1))
+}
+
+/// [`orders`] with tables of at most about `bytes`.
+pub fn orders_within(movement: &Movement, field: &Columns, goal: &Goal, bytes: u64) -> Vec<u64> {
+    if field.height().max(goal.height) <= LOW_ROWS {
+        orders_with::<Low>(movement, field, goal, Limits::new::<Low>(bytes))
+    } else {
+        orders_with::<Columns>(movement, field, goal, Limits::new::<Columns>(bytes))
+    }
+}
+
+fn orders_with<K: Key>(movement: &Movement, field: &Columns, goal: &Goal, limits: Limits) -> Vec<u64> {
+    let mut search = Search::<K> {
         movement,
         goal: *goal,
+        limits,
         memo: FxHashMap::default(),
         spin: FxHashMap::default(),
         kids: FxHashMap::default(),
+        kids_fields: 0,
         small: FxHashMap::default(),
+        tiny: FxHashMap::default(),
     };
-    let mut bits = search.solve(field, NO_HOLD, 0x7f, &[u64::MAX; WORDS]);
+    let mut bits = search.solve(K::new(field), NO_HOLD, 0x7f, &[u64::MAX; WORDS]);
     bits[WORDS - 1] &= (1u64 << (ORDERS % 64)) - 1;
     bits
 }
@@ -494,6 +640,20 @@ mod tests {
         let f = rows(&["XXXXX_XXXX", "XXXX_XXXXX", "XXXXX_XXXX"]);
         let bits = orders(&m, &f, &goal);
         assert_eq!(bits.iter().map(|w| w.count_ones()).sum::<u32>(), 0);
+    }
+
+    /// The answers do not depend on the table sizes or on how fields are packed.
+    #[test]
+    fn small_tables_change_nothing() {
+        let m = Movement::new(RotationSystem::srs(), DropType::Softdrop).unwrap();
+        let goal = Goal { lines: 2, mini: false, height: 3, clears_before: true };
+        for f in [rows(&["X_________", "___XXXXXXX", "X_XXXXXXXX"]), rows(&["_________X", "XXXXXXX___", "XXXXXXXX_X"])] {
+            let want = orders(&m, &f, &goal);
+            assert!(want.iter().any(|&w| w != 0));
+            let small = Limits { tiny: 2000, small: 50, spin: 2000, kids: 40000 };
+            assert_eq!(orders_with::<Low>(&m, &f, &goal, small), want);
+            assert_eq!(orders_with::<Columns>(&m, &f, &goal, Limits::new::<Columns>(1 << 26)), want);
+        }
     }
 
     /// The shape-first T-spin check agrees with trying every reachable locking T.

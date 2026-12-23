@@ -36,7 +36,7 @@ pub fn full_rows(grid: Grid, height: usize) -> u16 {
 }
 
 /// Column bitboard of the visible field after clearing `cleared` rows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Columns(pub [u32; WIDTH]);
 
 impl Columns {

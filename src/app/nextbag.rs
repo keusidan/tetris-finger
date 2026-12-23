@@ -74,11 +74,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let pool = thread_pool(&opts)?;
     pool.install(|| {
         use rayon::prelude::*;
+        let bytes = nextbag::table_bytes(fields.len().min(rayon::current_num_threads()));
         let done: Vec<(usize, Vec<u64>)> = fields
             .par_iter()
             .enumerate()
             .map(|(i, f)| {
-                let bits = nextbag::orders(&movement, f, &goal);
+                let bits = nextbag::orders_within(&movement, f, &goal, bytes);
                 print(&inputs[i], &bits);
                 (i, bits)
             })
