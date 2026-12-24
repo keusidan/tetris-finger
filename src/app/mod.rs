@@ -8,6 +8,7 @@ pub mod lut;
 pub mod nextbag;
 pub mod path;
 pub mod path_csv;
+pub mod path_opener;
 pub mod percent;
 pub mod ren;
 pub mod setup;

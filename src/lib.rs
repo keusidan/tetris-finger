@@ -11,12 +11,15 @@
 //! * [`pcexist`] — does a perfect clear exist, for many piece supplies on one field at once
 //! * [`path`] — the `path` command
 //! * [`lut`] — precomputed 4-line perfect-clear table
+//! * [`boards`] — the `.tfb` board file format
+//! * [`opener`] — openers of two bags with a T-spin triple, a double and a perfect clear
 //! * [`mirror`] — one of every mirrored pair of piece sets on a symmetric field
 //! * [`spin`] — the `spin` command (T-spin setups with scaffolds and roofs)
 
 // Grid code indexes rows and columns by coordinate on purpose.
 #![allow(clippy::needless_range_loop, clippy::type_complexity)]
 
+pub mod boards;
 pub mod buildup;
 pub mod colorfield;
 pub mod cover;
@@ -26,6 +29,7 @@ pub mod kicks;
 pub mod lut;
 pub mod mirror;
 pub mod nextbag;
+pub mod opener;
 pub mod pack;
 pub mod path;
 pub mod path_hold;

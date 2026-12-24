@@ -33,6 +33,9 @@ pub const SPEC: Spec = &[
     ("o", "output-base", Kind::Value),
     ("th", "threads", Kind::Value),
     ("cb", "cached-bit", Kind::Value),
+    ("tst", "tst", Kind::Flag),
+    ("tsd", "tsd", Kind::Flag),
+    ("n", "count", Kind::Value),
 ];
 
 /// `base` without its extension; an empty name or a directory gets "path".
@@ -53,10 +56,16 @@ fn suffixed_output_path(base: &str, kind: &str, ext: &str) -> PathBuf {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let mut opts = Opts::parse(SPEC, args)?;
+    let mut opts = Opts::parse_with_bare(SPEC, args, "patterns")?;
     if opts.has("help") {
         print!("{}", help_text("path", "list every perfect clear buildable from the patterns", SPEC));
         return Ok(());
+    }
+    if opts.has("tst") || opts.has("tsd") {
+        return super::path_opener::run(&opts);
+    }
+    if opts.has("count") {
+        return Err("--count is for --tst --tsd only".to_owned());
     }
     let reserved_mode = opts.yes_no("reserved", false)?;
     let mut html = false;

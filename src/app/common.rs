@@ -33,7 +33,8 @@ fn looks_like_option(arg: &str) -> bool {
     chars.next() == Some('-') && chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
 }
 
-fn parse_into(spec: Spec, args: &[String]) -> Result<HashMap<&'static str, Vec<String>>, String> {
+/// `bare`: the option that takes arguments without a name.
+fn parse_into(spec: Spec, args: &[String], bare: Option<&'static str>) -> Result<HashMap<&'static str, Vec<String>>, String> {
     let mut map: HashMap<&'static str, Vec<String>> = HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -45,6 +46,10 @@ fn parse_into(spec: Spec, args: &[String]) -> Result<HashMap<&'static str, Vec<S
             }
         } else if let Some(short) = arg.strip_prefix('-') {
             (short, None, false)
+        } else if let Some(bare) = bare {
+            map.entry(bare).or_default().push(arg.clone());
+            i += 1;
+            continue;
         } else {
             return Err(format!("Unexpected argument: {arg}"));
         };
@@ -78,12 +83,17 @@ fn parse_into(spec: Spec, args: &[String]) -> Result<HashMap<&'static str, Vec<S
 
 impl Opts {
     pub fn parse(spec: Spec, args: &[String]) -> Result<Opts, String> {
-        Ok(Opts { values: parse_into(spec, args)?, fallback: HashMap::new() })
+        Ok(Opts { values: parse_into(spec, args, None)?, fallback: HashMap::new() })
+    }
+
+    /// Like `parse`, with arguments that have no option name as values of `bare`.
+    pub fn parse_with_bare(spec: Spec, args: &[String], bare: &'static str) -> Result<Opts, String> {
+        Ok(Opts { values: parse_into(spec, args, Some(bare))?, fallback: HashMap::new() })
     }
 
     /// Add options from a fumen comment (ignored if they do not parse).
     pub fn add_fallback(&mut self, spec: Spec, args: &[String]) {
-        if let Ok(map) = parse_into(spec, args) {
+        if let Ok(map) = parse_into(spec, args, None) {
             for (k, v) in map {
                 self.fallback.entry(k).or_insert(v);
             }
