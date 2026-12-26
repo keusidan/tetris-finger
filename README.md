@@ -8,7 +8,7 @@
 | コマンド | 内容 | solution-finder との一致 |
 |---|---|---|
 | `path` | パターンから組めるパフェ手順をすべて列挙（既定は HTML、`-f fumen` でテト譜、`-f csv` で CSV。`-L 2` で minimal、`-r yes` で指定ミノの固定） | 解の集合が一致（fuzz テスト） |
-| `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン | 成功率・ツリー・失敗パターンの並びまで一致（8 ケース、`tests/compat`） |
+| `percent` | 全ミノ順に対するパフェ成功率・ツリー・失敗パターン（既定はネクスト 5 個まで見える場合） | `-n all` で成功率・ツリー・失敗パターンの並びまで一致（8 ケース、`tests/compat`） |
 | `setup` | fill / margin / free で指定したマスを埋める置き方を列挙 | 8 ケースで解の集合・手順数・「使用ミノ」の並びまで一致（`tests/compat`） |
 | `cover` | 各テト譜を組めるミノ順の割合（モード・ミラー・ページ範囲） | ドキュメントの例と 80 以上の組み合わせで一致。11 ケースは標準出力・表まで `tests/compat` で確認 |
 | `spin` | T スピンできる置き方（足場・屋根の探索込み） | ドキュメントの例で 201 件すべて一致 |
@@ -28,7 +28,8 @@ cargo build --release
 # => output/path_unique.html（solution-finder と同じ HTML）
 ./target/release/tetris-finger path -t v115@... -p 'LJITZSTSJZ' -f fumen -o output/path
 # => output/path_unique.txt（1 行 1 解のテト譜）
-./target/release/tetris-finger percent -t v115@... -p '*p7' -c 4
+./target/release/tetris-finger percent -t v115@... -p '*p7' -c 4          # ネクスト 5 個
+./target/release/tetris-finger percent -t v115@... -p '*p7' -c 4 -n all   # 順番が全部わかっている場合（solution-finder と同じ）
 ./target/release/tetris-finger spin -t v115@zgD8FeE8EeF8DeG8CeH8LeAgH -p '*p7' -ft 4
 ./target/release/tetris-finger <command> --help   # オプション一覧
 ```
@@ -46,6 +47,28 @@ cargo build --release
 | `-o, --output-base` | 出力先（`-` で標準出力） |
 | `-th, --threads` | スレッド数（0 以下で全コア） |
 | `-lp, --log-path` | ログファイル |
+
+### `percent -n, --next`（独自）
+
+`percent` は、操作中のミノとネクスト 5 個だけが見えている前提で、最善に選んだときの成功率を出します。
+
+| 値 | 意味 |
+|---|---|
+| `5`（既定） | ネクストが 5 個見える。`0` 以上の好きな数を指定できます |
+| `all` | ミノ順が最後までわかっている。solution-finder と同じ計算で、出力も同じです |
+
+* まだ見えていないミノは、パターンに合う順（重複なし）がどれも同じ確率で来るものとします。7 種 1 巡で残りが決まるミノは、見えていなくてもわかるものとして扱います
+* ホールドが空のときにホールドすると、次のミノを置く前に、見えるミノが 1 個増えます
+* ホールドは空から始まります。パターンの先頭にホールド済みのミノを書いた場合（`T,*p7` など）、最初の判断で見えるミノが実際より 1 個少なくなります
+* 同じ成功率の選び方が複数あるときは 1 つに決めます。合計は変わりませんが、失敗パターンの一覧と、最初に見えるミノより深いツリーの値は選び方で変わることがあります
+* 使うミノが 6 個以下なら最初に全部見えるので、`all` と同じ値になります
+
+空の 4 段・`*p7,*p3`・ホールドありの成功率と時間（4 コア）:
+
+| `-n` | 成功率 | 時間 | 最大メモリ |
+|---|---|---|---|
+| `5` | 97.31 % | 56 s | 3.2 GB |
+| `all` | 100 % | 22 s | 1.1 GB |
 
 `path -f fumen` の出力 `<出力名>_unique.txt` は 1 行に 1 解のテト譜です。1 ページ目が初期盤面と最初のミノで、
 以降 1 ページ 1 ミノずつ組み立て順に置かれ、ページ間でライン消去されます。
@@ -217,7 +240,7 @@ tetris-finger lut info boards.tfb
 * `percent`: solution-finder は失敗パターンを `HashSet<LongPieces>` の走査順で出すため、その順（ハッシュの上位ビットの折り畳み・
   テーブルサイズ・挿入順）を再現しています（パターンの列挙が 600 万を超えるときは再現せず、従来の辞書順）。
   ツリーの `*` 行（根の子が 2 つ以上のときだけ）、`-td` の上限（パターンのミノ数）、`-fc 0` / `-fc -1`、`nothing`、
-  ミノ数が多すぎるときの警告ブロックも合わせました。JVM のロケールが UTF-8 でないと `∟` は `?` で出ます（比較では同一視）
+  ミノ数が多すぎるときの警告ブロックも合わせました（いずれも `-n all` のとき。既定のネクスト 5 個は独自の計算で、設定に `Next: 5` の行が増えます）。JVM のロケールが UTF-8 でないと `∟` は `?` で出ます（比較では同一視）
 * `util seq` は solution-finder の `CountReverse/ForwardOrderLookUp`・`limit`・方程式の解釈を移植し、列挙順（`PermutationIterable`）も
   合わせました。差が残る点: `[...]`（括弧）の中の並びは Java が `HashSet<Piece>` の順（実行ごとに保証されない）のため、Rust はミノ名順です
   （出力される**集合**は一致）。`util seq` のエラー時の終了コードは Java が 0、こちらは 1 です
@@ -258,6 +281,7 @@ src/
   path.rs     path コマンド本体（rayon で並列化）
   pcexist.rs  1 つの盤面で、残りミノの組ごとにパフェがあるかをまとめて判定（ライブラリのみ。ミノ順は問わない）
   percent.rs  percent: 組める手の和集合グラフ（StackGraph）とミノ順オートマトンの積をメモ化して評価
+  preview.rs  percent: 見えるネクストの数を限った成功率（同じに見えるミノ順ごとに最善の手を選ぶ）
   cover.rs    cover: テト譜の配置を元座標のミノ集合に戻し、percent と同じ評価器を使う
   setup.rs    setup: fill マスの完全被覆 + 積める順の数え上げ
   spin.rs     spin: T 位置ごとの完全被覆 → 足場 → 屋根 → 必要性の確認
@@ -349,7 +373,7 @@ SFINDER="java -jar sfinder.jar" python3 scripts/make_golden.py spin_ seq_ # 接�
 
 * パフェテンプレ 14 ケース（solution-finder 0.502 で公表された値）: 全体の成功率と最初のミノ別の成功率が一致すること
 * 空の盤面からの 1 回目のパフェ（`*p7,*p3`、4 段）: ホールドありで 100%、ホールドなしで 97.27%（後者はこの実装の値を回帰値として固定）。
-  リリースビルドで約 1 分半かかるため `#[ignore]` にしています
+  どちらも `-n all` の値です。ネクスト 5 個では 97.31%（この実装の値）。リリースビルドで 2 分ほどかかるため `#[ignore]` にしています
 
 ```bash
 cargo test --test percent_known                                # テンプレ 14 ケース

@@ -4,6 +4,7 @@
 //! (`percent -fc 1 -td 1`, 4 lines, hold, soft drop, SRS): the overall rate and the
 //! rate per first piece. The first perfect clear from an empty field with hold is
 //! 100% for every sequence of the first bag plus three pieces of the second.
+//! These rates know the whole order in advance (`--next all`); one more test has the default of five.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -151,7 +152,7 @@ const TEMPLATES: &[(&str, &str, &str, &str, [&str; 7])] = &[
 fn template_rates_match_known_values() {
     let mut failures = Vec::new();
     for &(name, fumen, pattern, total, by_first) in TEMPLATES {
-        let (rates, success) = percent(name, &["-t", fumen, "-p", pattern]);
+        let (rates, success) = percent(name, &["-t", fumen, "-p", pattern, "--next", "all"]);
         let expected: BTreeMap<char, String> =
             "TILJSZO".chars().zip(by_first).map(|(p, r)| (p, format!("{r} %"))).collect();
         if rates.total != format!("{total} %") || !success.starts_with(&format!("{total}%")) || rates.by_first != expected {
@@ -168,7 +169,7 @@ fn template_rates_match_known_values() {
 #[test]
 #[ignore]
 fn first_perfect_clear_with_hold_is_always_possible() {
-    let (rates, success) = percent("first_pc", &["-t", "v115@vhAAgH", "-c", "4", "-p", "*p7,*p3"]);
+    let (rates, success) = percent("first_pc", &["-t", "v115@vhAAgH", "-c", "4", "-p", "*p7,*p3", "--next", "all"]);
     assert_eq!(success, "100.00% (1058400/1058400)");
     assert_eq!(rates.total, "100.00 %");
 }
@@ -177,6 +178,24 @@ fn first_perfect_clear_with_hold_is_always_possible() {
 #[test]
 #[ignore]
 fn first_perfect_clear_without_hold() {
-    let (_, success) = percent("first_pc_no_hold", &["-t", "v115@vhAAgH", "-c", "4", "-p", "*p7,*p3", "-H", "avoid"]);
+    let (_, success) = percent("first_pc_no_hold", &["-t", "v115@vhAAgH", "-c", "4", "-p", "*p7,*p3", "-H", "avoid", "--next", "all"]);
     assert_eq!(success, "97.27% (1029547/1058400)");
+}
+
+/// With five next pieces the last three pieces are not seen at the first decisions.
+#[test]
+#[ignore]
+fn first_perfect_clear_with_five_next_pieces() {
+    let (rates, success) = percent("first_pc_next_5", &["-t", "v115@vhAAgH", "-c", "4", "-p", "*p7,*p3"]);
+    assert_eq!(success, "97.31% (1029939/1058400)");
+    assert_eq!(rates.total, "97.31 %");
+}
+
+/// Up to six pieces are all in view at the start, so nothing changes for them.
+#[test]
+fn five_next_pieces_see_all_of_six() {
+    for &(name, fumen, pattern, total, _) in TEMPLATES {
+        let (rates, _) = percent(&format!("{name}_next"), &["-t", fumen, "-p", pattern]);
+        assert_eq!(rates.total, format!("{total} %"), "{name}");
+    }
 }

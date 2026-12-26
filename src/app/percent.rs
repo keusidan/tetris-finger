@@ -13,6 +13,7 @@ pub const SPEC: Spec = &[
     ("p", "patterns", Kind::Value),
     ("pp", "patterns-path", Kind::Value),
     ("H", "hold", Kind::Value),
+    ("n", "next", Kind::Value),
     ("K", "kicks", Kind::Value),
     ("d", "drop", Kind::Value),
     ("c", "clear-line", Kind::Value),
@@ -100,6 +101,18 @@ fn java_order_failures(patterns: &[Pattern], result: &PercentResult, limit: usiz
     Some(out)
 }
 
+/// Pieces seen after the one in play unless `--next` says otherwise.
+const NEXT: usize = 5;
+
+/// `--next`: a number, or `all` (`None`) for the whole order known in advance.
+fn next_pieces(opts: &Opts) -> Result<Option<usize>, String> {
+    match opts.get("next").map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(Some(NEXT)),
+        Some(v) if v == "all" => Ok(None),
+        Some(v) => v.parse().map(Some).map_err(|_| format!("Invalid --next: {v} (a number, or 'all')")),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut opts = Opts::parse(SPEC, args)?;
     if opts.has("help") {
@@ -115,6 +128,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let field = loaded.field.to_field_def(height)?;
     let patterns = load_patterns(&opts)?;
     let hold = use_hold(&opts)?;
+    let next = next_pieces(&opts)?;
     let movement = load_movement(&opts)?;
     let tree_depth = opts.int("tree-depth")?.unwrap_or(3);
     let failed_count = opts.int("failed-count")?.unwrap_or(100);
@@ -127,12 +141,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out(format!("Using hold: {}", if hold { "use" } else { "avoid" }));
     log.out(format!("Kicks: {}", movement.rotation_system().name()));
     log.out(format!("Drop: {}", movement.drop_type().name()));
+    if let Some(next) = next {
+        log.out(format!("Next: {next}"));
+    }
     pattern_summary(&mut log, &patterns);
     log.out("");
 
     let pool = thread_pool(&opts)?;
     let lut = load_lut(&opts, &field, &mut log)?;
-    let request = PercentRequest { field: &field, patterns, use_hold: hold, movement: &movement, lut: lut.as_ref() };
+    let request = PercentRequest { field: &field, patterns, use_hold: hold, next, movement: &movement, lut: lut.as_ref() };
     let result = match pool.install(|| percent::run(&request)) {
         Ok(r) => r,
         Err(e) => {

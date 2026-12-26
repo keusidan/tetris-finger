@@ -191,6 +191,7 @@ fn minimal_layer_keeps_every_covered_sequence() {
             field: &field,
             patterns: patterns(),
             use_hold,
+            next: None,
             movement: &movement,
             lut: None,
         };

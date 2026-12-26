@@ -44,7 +44,7 @@ def main():
         open(fp, "w").write(field_text(grid, height))
         common = ["percent", "--field-path", fp, "-p", pat, "--hold", hold, "--drop", drop, "-td", "2"]
         jp, jt = run(["java", "-jar", jar] + common + ["--log-path", os.path.join(d, "java.log")], 900)
-        rp, rt = run([TF] + common + ["--log-path", os.path.join(d, "rust.log")], 900)
+        rp, rt = run([TF] + common + ["--next", "all", "--log-path", os.path.join(d, "rust.log")], 900)
         tj += jt
         tr += rt
         js, jtree = summary(jp.stdout)

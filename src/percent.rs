@@ -17,6 +17,7 @@ use crate::pack::{PackPiece, Packer};
 use crate::path::piece_counts;
 use crate::pattern::{CounterFilter, NO_STATE, Pattern, SeqDfa, Sequences};
 use crate::piece::Piece;
+use crate::preview::evaluate_seen;
 use crate::reach::Movement;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -24,8 +25,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const NONE: u32 = u32::MAX;
-const NO_HOLD: u8 = 7;
+pub(crate) const NONE: u32 = u32::MAX;
+pub(crate) const NO_HOLD: u8 = 7;
 
 /// Fields reachable while stacking some perfect-clear piece set, and the moves between them.
 pub struct StackGraph {
@@ -281,19 +282,17 @@ impl Bits {
     }
 
     pub fn count_range(&self, start: u64, len: u64) -> u64 {
-        let mut n = 0;
-        let mut i = start;
-        let end = start + len;
-        while i < end {
-            if i.is_multiple_of(64) && i + 64 <= end {
-                n += self.words[(i / 64) as usize].count_ones() as u64;
-                i += 64;
-            } else {
-                n += self.get(i) as u64;
-                i += 1;
-            }
+        if len == 0 {
+            return 0;
         }
-        n
+        let (a, b) = ((start / 64) as usize, ((start + len - 1) / 64) as usize);
+        let first = u64::MAX << (start % 64);
+        let last = u64::MAX >> (63 - (start + len - 1) % 64);
+        if a == b {
+            return (self.words[a] & first & last).count_ones() as u64;
+        }
+        let middle: u64 = self.words[a + 1..b].iter().map(|w| w.count_ones() as u64).sum();
+        (self.words[a] & first).count_ones() as u64 + middle + (self.words[b] & last).count_ones() as u64
     }
 
     pub fn set_range(&mut self, start: u64, len: u64) {
@@ -322,6 +321,24 @@ impl Bits {
             if shift != 0 && base + k + 1 < self.words.len() {
                 self.words[base + k + 1] |= w >> (64 - shift);
             }
+        }
+    }
+
+    /// `self[start..start + len] = other[start..start + len]`.
+    pub fn copy_range(&mut self, other: &Bits, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let (a, b) = ((start / 64) as usize, ((start + len - 1) / 64) as usize);
+        for i in a..=b {
+            let mut mask = u64::MAX;
+            if i == a {
+                mask &= u64::MAX << (start % 64);
+            }
+            if i == b {
+                mask &= u64::MAX >> (63 - (start + len - 1) % 64);
+            }
+            self.words[i] = self.words[i] & !mask | other.words[i] & mask;
         }
     }
 
@@ -355,42 +372,40 @@ impl Bits {
 
     /// Every bit in `start..start + len` is set (stops at the first clear bit).
     pub fn range_full(&self, start: u64, len: u64) -> bool {
-        let end = start + len;
-        let mut i = start;
-        while i < end {
-            if i.is_multiple_of(64) && i + 64 <= end {
-                if self.words[(i / 64) as usize] != u64::MAX {
-                    return false;
-                }
-                i += 64;
-            } else {
-                if !self.get(i) {
-                    return false;
-                }
-                i += 1;
-            }
+        if len == 0 {
+            return true;
         }
-        true
+        let (a, b) = ((start / 64) as usize, ((start + len - 1) / 64) as usize);
+        let first = u64::MAX << (start % 64);
+        let last = u64::MAX >> (63 - (start + len - 1) % 64);
+        if a == b {
+            return !self.words[a] & first & last == 0;
+        }
+        !self.words[a] & first == 0 && self.words[a + 1..b].iter().all(|&w| w == u64::MAX) && !self.words[b] & last == 0
     }
 }
 
-struct Eval<'a> {
+pub(crate) struct Eval<'a> {
     graph: &'a StackGraph,
     dfa: &'a SeqDfa,
     use_hold: bool,
     memo: FxHashMap<(u32, u8, u32), Rc<Bits>>,
 }
 
-impl Eval<'_> {
+impl<'a> Eval<'a> {
     const MEMO_MAX_BITS: u64 = 1 << 14;
     const MEMO_MAX_ENTRIES: usize = 1 << 22;
+
+    pub(crate) fn new(graph: &'a StackGraph, dfa: &'a SeqDfa, use_hold: bool) -> Eval<'a> {
+        Eval { graph, dfa, use_hold, memo: FxHashMap::default() }
+    }
 
     fn has_move(&self, node: u32, piece: u8, to: u32) -> bool {
         self.graph.moves(node, piece).contains(&to)
     }
 
     /// OR the successful sequences below `q` (restricted to `prefix`) into `out[offset..]`.
-    fn solve_into(&mut self, node: u32, hold: u8, q: u32, prefix: &[u8], out: &mut Bits, offset: u64) {
+    pub(crate) fn solve_into(&mut self, node: u32, hold: u8, q: u32, prefix: &[u8], out: &mut Bits, offset: u64) {
         let len = if prefix.is_empty() { self.dfa.count[q as usize] } else { self.prefix_count(q, prefix) };
         if node == self.graph.full {
             out.set_range(offset, len);
@@ -423,7 +438,7 @@ impl Eval<'_> {
         self.children_into(node, hold, q, prefix, out, offset);
     }
 
-    fn prefix_count(&self, mut q: u32, prefix: &[u8]) -> u64 {
+    pub(crate) fn prefix_count(&self, mut q: u32, prefix: &[u8]) -> u64 {
         for &p in prefix {
             q = self.dfa.next[q as usize][p as usize];
             if q == NO_STATE {
@@ -482,7 +497,7 @@ pub fn evaluate_serial(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits
     if graph.start == NONE || graph.full == NONE {
         return success;
     }
-    let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
+    let mut eval = Eval::new(graph, dfa, use_hold);
     eval.solve_into(graph.start, NO_HOLD, 0, &[], &mut success, 0);
     success
 }
@@ -490,7 +505,7 @@ pub fn evaluate_serial(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool) -> Bits
 /// Like [`evaluate_serial`] for the sequences that start with `prefix` only; the bits are those of
 /// the leaves below it.
 pub fn evaluate_prefix(graph: &StackGraph, dfa: &SeqDfa, use_hold: bool, prefix: &[u8]) -> Bits {
-    let mut eval = Eval { graph, dfa, use_hold, memo: FxHashMap::default() };
+    let mut eval = Eval::new(graph, dfa, use_hold);
     let mut bits = Bits::zeros(eval.prefix_count(0, prefix));
     if graph.start != NONE && graph.full != NONE {
         eval.solve_into(graph.start, NO_HOLD, 0, prefix, &mut bits, 0);
@@ -545,6 +560,8 @@ pub struct PercentRequest<'a> {
     pub field: &'a FieldDef,
     pub patterns: Vec<Pattern>,
     pub use_hold: bool,
+    /// Pieces seen after the one in play; `None` = the whole order is known.
+    pub next: Option<usize>,
     pub movement: &'a Movement,
     /// Precomputed sets for the empty field, used when it applies.
     pub lut: Option<&'a Lut>,
@@ -618,7 +635,10 @@ pub fn run(request: &PercentRequest) -> Result<PercentResult, String> {
     let counters = CounterFilter::new(sequences.maximal_counters());
     let graph = StackGraph::build(request.field, request.movement, &counters, request.lut)?;
 
-    let success = evaluate(&graph, &dfa, request.use_hold);
+    let success = match request.next {
+        Some(next) => evaluate_seen(&graph, &dfa, request.use_hold, next),
+        None => evaluate(&graph, &dfa, request.use_hold),
+    };
 
     Ok(PercentResult {
         dfa,

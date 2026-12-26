@@ -263,6 +263,8 @@ fn percent_output_matches() {
         let out = Command::new(env!("CARGO_BIN_EXE_tetris-finger"))
             .current_dir(root())
             .args(&case.args)
+            // solution-finder knows the whole order.
+            .args(["--next", "all"])
             .args(["-lp", if cfg!(windows) { "NUL" } else { "/dev/null" }])
             .output()
             .unwrap();

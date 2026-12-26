@@ -35,6 +35,7 @@ pub mod path;
 pub mod path_hold;
 pub mod pcexist;
 pub mod percent;
+pub mod preview;
 pub mod pattern;
 pub mod piece;
 pub mod reach;
