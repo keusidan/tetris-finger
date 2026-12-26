@@ -2,9 +2,14 @@
 
 use super::common::*;
 use rustc_hash::FxHashSet;
-use tetris_finger::pattern::Pattern;
-use tetris_finger::percent::{self, PercentRequest, PercentResult};
+use tetris_finger::field::FieldDef;
+use tetris_finger::kicks::RotationSystem;
+use tetris_finger::path::piece_counts;
+use tetris_finger::pattern::{CounterFilter, Pattern, SeqDfa, Sequences};
+use tetris_finger::percent::{self, Bits, PercentRequest, PercentResult};
 use tetris_finger::piece::Piece;
+use tetris_finger::reach::{DropType, Movement};
+use tetris_finger::rough;
 
 pub const SPEC: Spec = &[
     ("h", "help", Kind::Flag),
@@ -14,6 +19,7 @@ pub const SPEC: Spec = &[
     ("pp", "patterns-path", Kind::Value),
     ("H", "hold", Kind::Value),
     ("n", "next", Kind::Value),
+    ("r", "rough", Kind::Flag),
     ("K", "kicks", Kind::Value),
     ("d", "drop", Kind::Value),
     ("c", "clear-line", Kind::Value),
@@ -101,6 +107,64 @@ fn java_order_failures(patterns: &[Pattern], result: &PercentResult, limit: usiz
     Some(out)
 }
 
+/// `--rough`: which orders surely have a solution, surely have none, or are left open.
+#[allow(clippy::too_many_arguments)]
+fn rough_check(opts: &Opts, mut log: Log, pool: &rayon::ThreadPool, field: &FieldDef, patterns: Vec<Pattern>, movement: &Movement, hold: bool, limit: i64) -> Result<(), String> {
+    if field.grid != 0 || field.height != 4 || !hold || movement.rotation_system().name() != RotationSystem::srs().name() || movement.drop_type() != DropType::Softdrop {
+        return Err("--rough is for the empty field with 4 rows, hold, srs and softdrop only".to_owned());
+    }
+    if next_pieces(opts)?.is_some() && opts.has("next") {
+        return Err("--rough knows the whole order in advance: leave out --next, or give 'all'".to_owned());
+    }
+    let start = std::time::Instant::now();
+    let (_, pop) = piece_counts(field, &patterns, hold)?;
+    let sequences = Sequences::new(patterns, pop);
+    let dfa = SeqDfa::new(&sequences);
+    let sorted = pool.install(|| rough::sort(&dfa, &CounterFilter::new(sequences.maximal_counters())))?;
+    let total = dfa.count[0];
+    let not_found = sorted.not_found.count_range(0, total);
+    let none = sorted.none.count_range(0, total);
+    let mut open = sorted.not_found;
+    open.words.iter_mut().zip(&sorted.none.words).for_each(|(a, b)| *a &= !b);
+
+    log.out("# Rough check");
+    log.out(format!("Orders = {total}"));
+    log.out(format!("  -> time = {} ms", start.elapsed().as_millis()));
+    let mut line = |name: &str, n: u64| log.out(format!("{name} = {n} ({:.4}%)", n as f64 * 100.0 / total.max(1) as f64));
+    line("solution      ", total - not_found);
+    line("undecided     ", not_found - none);
+    line("no solution   ", none);
+    log.out("");
+    log.out(format!("Orders without a solution are all among the {not_found} of 'undecided' and 'no solution';"));
+    log.out(format!("orders with one are all among the {} of 'solution' and 'undecided'.", total - none));
+    for (name, bits) in [("No solution", &sorted.none), ("Undecided", &open)] {
+        if limit == 0 {
+            break;
+        }
+        log.out("");
+        log.out(if limit < 0 { format!("{name} (all)") } else { format!("{name} (max. {limit})") });
+        let mut lines = Vec::new();
+        let mut left = if limit < 0 { u64::MAX } else { limit as u64 };
+        let mut shown = Bits::zeros(total);
+        bits.for_each_in(0, total, |i| {
+            if left > 0 {
+                shown.set_range(i, 1);
+                left -= 1;
+            }
+        });
+        dfa.for_each_sequence(&shown, |s| lines.push(s.iter().map(|&p| Piece::from_index(p as usize).name()).collect::<String>()));
+        if lines.is_empty() {
+            lines.push("nothing".to_owned());
+        }
+        lines.into_iter().for_each(|l| log.out(l));
+    }
+    log.out("");
+    log.out("# Finalize");
+    log.out("done");
+    log.save();
+    Ok(())
+}
+
 /// Pieces seen after the one in play unless `--next` says otherwise.
 const NEXT: usize = 5;
 
@@ -128,7 +192,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let field = loaded.field.to_field_def(height)?;
     let patterns = load_patterns(&opts)?;
     let hold = use_hold(&opts)?;
-    let next = next_pieces(&opts)?;
+    let next = if opts.has("rough") && opts.get("next").is_none() { None } else { next_pieces(&opts)? };
     let movement = load_movement(&opts)?;
     let tree_depth = opts.int("tree-depth")?.unwrap_or(3);
     let failed_count = opts.int("failed-count")?.unwrap_or(100);
@@ -148,6 +212,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     log.out("");
 
     let pool = thread_pool(&opts)?;
+    if opts.has("rough") {
+        return rough_check(&opts, log, &pool, &field, patterns, &movement, hold, failed_count);
+    }
     let lut = load_lut(&opts, &field, &mut log)?;
     let request = PercentRequest { field: &field, patterns, use_hold: hold, next, movement: &movement, lut: lut.as_ref() };
     let result = match pool.install(|| percent::run(&request)) {

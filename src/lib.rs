@@ -10,6 +10,7 @@
 //! * [`buildup`] — build order search with hold
 //! * [`pcexist`] — does a perfect clear exist, for many piece supplies on one field at once
 //! * [`path`] — the `path` command
+//! * [`rough`] — quick sorting of orders by whether a perfect clear of the empty field exists
 //! * [`lut`] — precomputed 4-line perfect-clear table
 //! * [`boards`] — the `.tfb` board file format
 //! * [`opener`] — openers of two bags with a T-spin triple, a double and a perfect clear
@@ -42,3 +43,4 @@ pub mod reach;
 pub mod setup;
 pub mod spin;
 pub mod ren;
+pub mod rough;

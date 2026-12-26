@@ -5,6 +5,7 @@ use super::common::*;
 use tetris_finger::boards::BoardFile;
 use tetris_finger::lut::Lut;
 use tetris_finger::opener::table;
+use tetris_finger::rough;
 
 pub const SPEC: Spec = &[
     ("h", "help", Kind::Flag),
@@ -52,6 +53,30 @@ fn openers(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const ROUGH_SPEC: Spec = &[
+    ("h", "help", Kind::Flag),
+    ("lu", "lut", Kind::Value),
+    ("s", "sets", Kind::Value),
+    ("o", "output", Kind::Value),
+    ("th", "threads", Kind::Value),
+];
+
+/// The data of `percent --rough` from the 4-row table (about 5 minutes on 4 cores).
+fn rough(args: &[String]) -> Result<(), String> {
+    let opts = Opts::parse(ROUGH_SPEC, args)?;
+    if opts.has("help") {
+        print!("{}", help_text("lut rough", "build the data of percent --rough from 4linepc.lut.gz (--sets: piece sets kept for each choice of ten pieces)", ROUGH_SPEC));
+        return Ok(());
+    }
+    let output = opts.get("output").unwrap_or("rough.bin");
+    let sets = opts.int("sets")?.map_or(rough::SETS, |n| n.max(1) as usize);
+    let lut = Lut::read(opts.get("lut").unwrap_or("4linepc.lut.gz"))?;
+    let bytes = thread_pool(&opts)?.install(|| rough::build(&lut, sets, &|line| println!("{line}")))?;
+    std::fs::write(output, &bytes).map_err(|e| format!("Failed to output file {output}: {e}"))?;
+    println!("{output}: {} bytes", bytes.len());
+    Ok(())
+}
+
 pub fn read_boards(path: &str) -> Result<BoardFile, String> {
     BoardFile::from_bytes(&std::fs::read(path).map_err(|e| format!("Cannot open {path}: {e}"))?).map_err(|e| format!("{path}: {e}"))
 }
@@ -59,12 +84,14 @@ pub fn read_boards(path: &str) -> Result<BoardFile, String> {
 pub fn run(args: &[String]) -> Result<(), String> {
     let (sub, rest) = match args.first().map(String::as_str) {
         Some("openers") => return openers(&args[1..]),
+        Some("rough") => return rough(&args[1..]),
         Some(s @ ("build" | "info")) => (s, &args[1..]),
         _ => {
             print!(
                 "tetris-finger lut — perfect-clear look-up table for an empty field\n\n\
                  USAGE:\n    tetris-finger lut build [-c 4] [-o 4linepc.lut.gz]\n    tetris-finger lut info <file>\n    \
-                 tetris-finger lut openers [-g O,-] [-o boards.tfb]\n\n\
+                 tetris-finger lut openers [-g O,-] [-o boards.tfb]\n    \
+                 tetris-finger lut rough [--lut 4linepc.lut.gz] [-o rough.bin]\n\n\
                  `path` and `percent` use the table automatically for an empty field when\n\
                  4linepc.lut(.gz) is in the current directory or next to the executable,\n\
                  or when given with --lut <file> (--lut none disables it).\n"
